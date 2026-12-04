@@ -17,6 +17,7 @@
 // opens the menu through a small D-Bus object. GNOME runs one copy of an extension, and a new
 // widget removes any copy an earlier build left in the top bar.
 
+import Atk from 'gi://Atk';
 import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
@@ -39,13 +40,18 @@ const SNAPSHOT = GLib.build_filenamev([GLib.get_user_cache_dir(), 'agent-usage',
 const COLLECTOR_TIMEOUT_S = 25; // the collector has its own 10 s timeouts; this only catches a hang
 const CLOCK_TICK_S = 30; // countdown text refresh while the menu is open (no fetching)
 const DIM = 150; // opacity of a stale snapshot while it is being refreshed (of 255)
+const REX_DIM = 212; // keeps Rex idle text above WCAG AA 4.5:1 while dimmed during refresh
+const REX_STALE_US = 30 * 1e6; // monotonic age after which Rex occupancy counts as stale
 const RECHECK_MS = 2500; // after a fix button's command finished: one re-check (user-initiated)
+const REX_RECHECK_MS = 500; // rex.service is Type=notify: systemctl returns after the state changed
 const CONFIRM_MS = 4000; // how long a two-step button stays armed
 
 const CLAUDE_UNIT = 'claude-remote-control.service';
 const CODEX_UNIT = 'codex-remote-control.service'; // the watchdog: starts/repairs the Codex service
 const CODEX_TIMER = 'codex-remote-control.timer';
 const GEMINI_UNIT = 'antigravity-cli-daemon.service';
+const REX_UNIT = 'rex.service';
+const REX_SOCKET = 'rex.socket';
 
 // Unique GType names per module instance, so a loader that re-imports this file (cache-busting
 // URL after an update) never hits "type name already registered".
@@ -102,6 +108,10 @@ const TAB_BY_KEY = Object.fromEntries(TABS.map(t => [t.key, t]));
 const PANEL_ICON = {
     iconFile: 'agent-usage-symbolic.svg',
     fallbackIcons: ['org.gnome.SystemMonitor-symbolic', 'power-profile-performance-symbolic'],
+};
+const REX_ICON = {
+    iconFile: 'rex-symbolic.svg',
+    fallbackIcons: ['view-dual-symbolic', 'utilities-terminal-symbolic'],
 };
 
 const ALIGN = Clutter.ActorAlign;
@@ -203,6 +213,27 @@ function safeLink(v, expectedHost = null) {
         if (u.get_scheme() !== 'https' || !ALLOWED_LINK_HOSTS.has(host))
             return null;
         return !expectedHost || host === expectedHost ? v : null;
+    } catch {
+        return null;
+    }
+}
+
+// Strict validators for Rex's Tailscale links (kept separate from ALLOWED_LINK_HOSTS).
+function safeTailscaleUrl(v) {
+    if (typeof v !== 'string' || v.length > 256)
+        return null;
+    const m = /^https:\/\/([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net)\/?$/.exec(v);
+    return m ? `https://${m[1]}` : null;
+}
+
+function safeTailscaleLoginUrl(v) {
+    if (typeof v !== 'string' || v.length > 256 || /[\s\x00-\x1f\x7f@]/.test(v))
+        return null;
+    try {
+        const u = GLib.Uri.parse(v, GLib.UriFlags.NONE);
+        if (u.get_scheme() !== 'https' || u.get_host() !== 'login.tailscale.com' || !(u.get_path() && u.get_path() !== '/'))
+            return null;
+        return v;
     } catch {
         return null;
     }
@@ -802,6 +833,246 @@ function buildModel(key, d, pending = new Set()) {
     return {key, account, usage, tokens, remote, level, summary};
 }
 
+const REX_RESULT_TEXT = {
+    'exit-code': 'Exited with an error',
+    signal: 'Crashed',
+    'core-dump': 'Crashed',
+    'oom-kill': 'Out of memory',
+    'start-limit-hit': 'Restarted too often',
+    timeout: 'Timed out',
+};
+
+// Shared Rex server model (independent of the three AI provider tabs).
+function rexModel(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.installed)
+        return null;
+    const state = `${raw.state ?? 'stopped'}`;
+    const sessions = Number.isFinite(num(raw.sessions)) ? num(raw.sessions) : null;
+    const terminals = Number.isFinite(num(raw.terminals)) ? num(raw.terminals) : null;
+    const since = Number.isFinite(num(raw.since)) ? num(raw.since) : null;
+    const socketUsable = Boolean(raw.socket_usable);
+    const socketActive = Boolean(raw.socket_active);
+    const enabled = `${raw.enabled ?? 'none'}`;
+    const persists = raw.persists !== undefined ? Boolean(raw.persists) : enabled !== 'none';
+    const updatePending = Boolean(raw.update_pending);
+    const restarts = num(raw.restarts) || 0;
+    const result = raw.result ? `${raw.result}` : null;
+    const bt = raw.by_tool && typeof raw.by_tool === 'object' ? raw.by_tool : {};
+    const byTool = {
+        claude: Math.max(0, num(bt.claude) || 0),
+        codex: Math.max(0, num(bt.codex) || 0),
+        gemini: Math.max(0, num(bt.gemini) || 0),
+    };
+    const ts = raw.tailscale && typeof raw.tailscale === 'object' ? raw.tailscale : {};
+    const tsConfigured = Boolean(ts.configured);
+    const tsState = `${ts.state ?? 'off'}`;
+    const httpsUrl = tsState === 'ready' ? safeTailscaleUrl(ts.https_url) : null;
+    const loginUrl = tsState === 'needs_login' ? safeTailscaleLoginUrl(ts.login_url) : null;
+    const httpsHost = httpsUrl ? httpsUrl.replace(/^https:\/\//, '') : null;
+
+    let level = 'idle';
+    let panelLevel = 'ok';
+    if (state === 'failed') {
+        level = 'bad';
+        panelLevel = 'bad';
+    } else if (state === 'restarting') {
+        level = 'warn';
+        panelLevel = 'warn';
+    } else if (state === 'starting' || state === 'stopping') {
+        level = 'warn';
+    } else if (state === 'running' || state === 'adhoc') {
+        if (tsState === 'needs_login' || tsState === 'needs_approval') {
+            level = 'warn';
+            panelLevel = 'warn';
+        } else {
+            level = 'ok';
+        }
+    }
+
+    const sesPhrase = sessions !== null
+        ? (sessions === 0 ? 'No sessions' : `${sessions} ${plural(sessions, 'session')}`)
+        : (terminals !== null && terminals > 0 ? `${terminals} ${plural(terminals, 'pane')}` : null);
+    let summary;
+    if (state === 'running') {
+        if (tsState === 'needs_login')
+            summary = [sesPhrase, 'Sign-in needed'].filter(Boolean).join(' · ');
+        else if (tsState === 'needs_approval')
+            summary = [sesPhrase, 'Approval needed'].filter(Boolean).join(' · ');
+        else if (tsState === 'ready')
+            summary = [sesPhrase ?? 'Running', 'Tailscale'].join(' · ');
+        else if (tsState === 'pending')
+            summary = [sesPhrase ?? 'Running', 'Tailscale starting'].join(' · ');
+        else if (tsState === 'off')
+            summary = sesPhrase ? `${sesPhrase} · local` : 'Running · local';
+        else
+            summary = sesPhrase ?? 'Running'; // passive/unknown: never claim unverified Tailscale readiness
+    } else if (state === 'adhoc') {
+        summary = [sesPhrase ?? 'Running', 'manual'].join(' · ');
+    } else if (state === 'standby') {
+        summary = 'Standby · starts on use';
+    } else if (state === 'stopped') {
+        summary = 'Stopped';
+    } else if (state === 'starting') {
+        summary = 'Starting…';
+    } else if (state === 'stopping') {
+        summary = 'Stopping…';
+    } else if (state === 'restarting') {
+        summary = restarts > 0 ? `Restarting · ${restarts}×` : 'Restarting…';
+    } else if (state === 'failed') {
+        summary = 'Service failed';
+    } else {
+        summary = titleCase(state);
+    }
+
+    const toolEntries = [
+        {key: 'claude', name: 'Claude', count: byTool.claude},
+        {key: 'codex', name: 'Codex', count: byTool.codex},
+        {key: 'gemini', name: 'Gemini', count: byTool.gemini},
+    ].filter(x => x.count > 0);
+    const toolTotal = toolEntries.reduce((a, b) => a + b.count, 0);
+
+    const startArgv = enabled === 'socket' && socketUsable
+        ? ['systemctl', '--user', 'start', REX_SOCKET, REX_UNIT]
+        : ['systemctl', '--user', 'start', REX_UNIT];
+    // Stop targets any active socket (even if masked) alongside the service so the listener closes too.
+    const stopArgv = socketActive
+        ? ['systemctl', '--user', 'stop', REX_SOCKET, REX_UNIT]
+        : ['systemctl', '--user', 'stop', REX_UNIT];
+    const actions = [];
+    if (state === 'running') {
+        actions.push({
+            id: 'rex-restart',
+            label: updatePending ? 'Restart to update' : 'Restart',
+            icon: 'view-refresh-symbolic',
+            argv: ['systemctl', '--user', 'restart', REX_UNIT],
+            destructive: true,
+            confirmVerb: 'restart',
+            done: 'Rex restarted',
+            recheckMs: REX_RECHECK_MS,
+        });
+        actions.push({
+            id: 'rex-stop',
+            label: 'Stop',
+            icon: 'media-playback-stop-symbolic',
+            tone: 'danger',
+            argv: stopArgv,
+            destructive: true,
+            confirmVerb: 'stop',
+            done: 'Rex stopped',
+            recheckMs: REX_RECHECK_MS,
+        });
+    } else if (state === 'standby') {
+        actions.push({
+            id: 'rex-start',
+            label: 'Start now',
+            icon: 'media-playback-start-symbolic',
+            tone: 'primary',
+            argv: ['systemctl', '--user', 'start', REX_UNIT],
+            done: 'Rex started',
+            recheckMs: REX_RECHECK_MS,
+        });
+        actions.push({
+            id: 'rex-stop',
+            label: 'Stop',
+            icon: 'media-playback-stop-symbolic',
+            argv: stopArgv,
+            destructive: true,
+            confirmVerb: 'stop',
+            done: 'Rex stopped',
+            recheckMs: REX_RECHECK_MS,
+        });
+    } else if (state === 'stopped') {
+        actions.push({
+            id: 'rex-start',
+            label: 'Start',
+            icon: 'media-playback-start-symbolic',
+            tone: 'primary',
+            argv: startArgv,
+            done: 'Rex started',
+            recheckMs: REX_RECHECK_MS,
+        });
+    } else if (state === 'failed') {
+        const resetArgv = socketUsable
+            ? ['systemctl', '--user', 'reset-failed', REX_UNIT, REX_SOCKET]
+            : ['systemctl', '--user', 'reset-failed', REX_UNIT];
+        actions.push({
+            id: 'rex-start',
+            label: 'Start',
+            icon: 'media-playback-start-symbolic',
+            tone: 'primary',
+            steps: [resetArgv, startArgv],
+            done: 'Rex started',
+            recheckMs: REX_RECHECK_MS,
+        });
+    } else if (state === 'starting' || state === 'restarting') {
+        actions.push({
+            id: 'rex-stop',
+            label: 'Stop',
+            icon: 'media-playback-stop-symbolic',
+            tone: 'danger',
+            argv: stopArgv,
+            destructive: true,
+            confirmVerb: 'stop',
+            done: 'Rex stopped',
+            recheckMs: REX_RECHECK_MS,
+        });
+    }
+
+    const reasonText = result && result !== 'success'
+        ? (REX_RESULT_TEXT[result] ?? 'Service stopped unexpectedly')
+        : null;
+    let note = null;
+    let statusHint = null;
+    if (state === 'running' && tsConfigured && tsState === 'unprobed') {
+        note = 'Tailscale on · add Rex’s status socket for live address & sign-in:';
+        statusHint = '--extra-listen unix://%t/rex/status.sock';
+    } else if (state === 'running' && tsConfigured && (tsState === 'unavailable' || tsState === 'unknown')) {
+        note = 'Tailscale status unavailable';
+    } else if (state === 'standby') {
+        note = tsConfigured ? 'Socket listening · phone access starts with server' : 'Socket listening · starts on next local use';
+    } else if (state === 'stopped') {
+        note = persists ? 'Returns at next login · phone access offline' : 'Stopped · phone access offline';
+    } else if (state === 'failed') {
+        note = [reasonText, restarts ? `${restarts} ${plural(restarts, 'restart')}` : null].filter(Boolean).join(' · ') || 'Service stopped unexpectedly';
+    } else if (state === 'restarting') {
+        note = [reasonText, restarts ? `${restarts} ${plural(restarts, 'restart')}` : null].filter(Boolean).join(' · ') || 'Restarting after error';
+    } else if (state === 'adhoc') {
+        note = 'Started outside systemd · exits when empty';
+    }
+
+    const accessibleName = `Rex server: ${summary}`;
+    return {
+        state, level, panelLevel, summary, accessibleName, since, sessions, terminals,
+        byTool, toolEntries, toolTotal, updatePending, tsConfigured, tsState, httpsUrl, httpsHost, loginUrl,
+        note, statusHint, actions,
+    };
+}
+
+// Single click-time confirmation policy for every destructive Rex control.
+function rexConfirmFor(m, a, stale) {
+    if (!m || !a.destructive)
+        return null;
+    const confirmLabel = a.confirmVerb === 'restart' ? 'Confirm restart' : 'Confirm stop';
+    if (stale)
+        return {label: confirmLabel, note: 'Status may be outdated. Saved layouts stay; running programs stop.'};
+    if (m.state === 'standby')
+        return null; // fresh standby: no Rex server process running
+    if (m.state === 'running' && m.sessions === 0 && m.terminals === 0 && m.toolTotal === 0)
+        return null; // fresh check verifying zero sessions, panes and AI tools
+    if (m.toolTotal > 0) {
+        const tools = m.toolEntries.map(t => `${t.count} ${t.name}`).join(' + ');
+        const scope = m.terminals !== null && m.terminals > m.toolTotal
+            ? `${m.terminals} ${plural(m.terminals, 'pane')} (${tools})`
+            : tools;
+        return {label: confirmLabel, note: `Ends ${scope}. Saved layouts stay; running programs stop.`};
+    }
+    if (m.sessions !== null && m.sessions > 0)
+        return {label: confirmLabel, note: `Ends ${m.sessions} ${plural(m.sessions, 'session')}. Saved layouts stay; running programs stop.`};
+    if (m.terminals !== null && m.terminals > 0)
+        return {label: confirmLabel, note: `Ends ${m.terminals} ${plural(m.terminals, 'pane')}. Saved layouts stay; running programs stop.`};
+    return {label: confirmLabel, note: 'Active sessions may be running. Saved layouts stay; running programs stop.'};
+}
+
 // ---------------------------------------------------------------------------------------------
 // Drawing helpers and custom widgets
 // ---------------------------------------------------------------------------------------------
@@ -1227,13 +1498,27 @@ const AgentUsageIndicator = GObject.registerClass({
         this._uuid = extension?.uuid ?? null;
         this._overviewId = 0; // waiting for the overview to close before opening (app launch)
         this._appLink = null; // the exported D-Bus object the app opens the menu through
-        this._icons = {panel: loadIcon(this._extPath, PANEL_ICON)};
+        this._icons = {panel: loadIcon(this._extPath, PANEL_ICON), rex: loadIcon(this._extPath, REX_ICON)};
         for (const t of TABS)
             this._icons[t.key] = loadIcon(this._extPath, t);
 
         this._tab = 'claude';
         this._data = null; // last good snapshot
         this._models = null; // {claude, codex, gemini} built from it
+        this._rexModel = null; // shared Rex server model (independent of provider tabs)
+        this._rexExpanded = false;
+        this._rexKey = null;
+        this._rexLive = [];
+        this._rexSettling = null; // {id, afterRun, failed, unverified} of Rex reconciliation state
+        this._rexErr = null; // {id, text} of the last failed rex-* command (independent of provider errors)
+        this._fitId = 0; // deferred scroll-border viewport check on tab switch
+        this._rexFetchedMono = 0; // monotonic timestamp (µs) of the last fresh Rex sample
+        this._rexButtons = new Map(); // control id -> St.Button (for focus restoration)
+        this._rexToggle = null;
+        this._rexTabPill = null;
+        this._rexTabPillIcon = null;
+        this._rexTabPillCount = null;
+        this._runSeq = 0; // monotonic collector invocation counter
         this._fetchedAt = 0;
         this._fetchSecs = 0;
         this._lastError = null; // {title, detail} of the last failed run
@@ -1258,8 +1543,9 @@ const AgentUsageIndicator = GObject.registerClass({
         this._actionMsg = null; // {text, level} footer note about the last fix command
         this._actionErr = null; // {id, text} error of the last failed fix, shown under its button
         this._recheckId = 0;
+        this._queuedRecheck = false;
         this._snapCancel = null;
-        this._armed = new Set(); // disarm functions of two-step buttons waiting for their second click
+        this._armed = new Map(); // disarm fn -> optional mutex group name
 
         this._buildPanelButton();
         this._buildMenu();
@@ -1384,6 +1670,7 @@ const AgentUsageIndicator = GObject.registerClass({
 
         // Tabs: segmented control with per-tab accent and a status dot for each tab with trouble.
         const tabs = homogeneous(hbox('au-tabs', {x_expand: true}));
+        this._tabs = tabs;
         this._tabButtons = {};
         this._tabDots = {};
         for (const t of TABS) {
@@ -1407,14 +1694,23 @@ const AgentUsageIndicator = GObject.registerClass({
         this._progress = new AuProgress({style_class: 'au-progress', x_expand: true});
         this._root.add_child(this._progress);
 
-        // Content viewport (clipped so the tab-switch slide never spills over the menu edge).
-        this._viewport = new St.Widget({
-            layout_manager: new Clutter.BinLayout(), x_expand: true, clip_to_allocation: true,
+        // Content viewport: clipped for the horizontal tab-switch slide, and height-capped on
+        // short displays so the tabs, shared Rex dock and footer always stay reachable.
+        this._viewport = new St.ScrollView({
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+            x_expand: true,
+            clip_to_allocation: true,
             style_class: 'au-viewport',
         });
         this._content = vbox('au-content-host', {x_expand: true}); // holds one page per tab
-        this._viewport.add_child(this._content);
+        this._viewport.set_child(this._content);
         this._root.add_child(this._viewport);
+
+        // Shared Rex terminal server dock (collapsible, independent of the provider tabs).
+        this._rexHost = vbox('au-rex-host', {x_expand: true, visible: false});
+        this._root.add_child(this._rexHost);
 
         // Footer: freshness + Quit + Refresh.
         const footer = hbox('au-footer', {x_expand: true});
@@ -1443,6 +1739,96 @@ const AgentUsageIndicator = GObject.registerClass({
         const dir = TABS.findIndex(t => t.key === key) > TABS.findIndex(t => t.key === this._tab) ? 1 : -1;
         this._tab = key;
         this._render('tab', dir);
+        this._syncRexTabPill();
+        // Chrome heights do not change on tab switch; defer the scroll-border check off the click frame.
+        if (!this._fitId) {
+            this._fitId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this._fitId = 0;
+                if (!this._destroyed)
+                    this._fitViewport();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    _fitViewport() {
+        if (this._fitId) {
+            GLib.source_remove(this._fitId);
+            this._fitId = 0;
+        }
+        try {
+            const idx = Main.layoutManager?.primaryIndex ?? 0;
+            const wa = Main.layoutManager?.getWorkAreaForMonitor?.(idx);
+            if (!wa || wa.height <= 0)
+                return;
+            // Convert physical work-area / actor pixels to logical CSS pixels so 2× HiDPI scales accurately.
+            const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+            const prefH = a => (a?.visible ? Math.ceil(a.get_preferred_height(-1)[1] ?? 0) : 0);
+            const chromeH = prefH(this._tabs) + prefH(this._progress) + prefH(this._rexHost) + prefH(this._footer);
+            const capPx = Math.max(Math.round(200 * scale), Math.floor(wa.height - chromeH - Math.round(54 * scale)));
+            const capCss = Math.floor(capPx / scale);
+            const next = `max-height: ${capCss}px;`;
+            if (this._viewport.style !== next)
+                this._viewport.style = next;
+            const contentH = Math.ceil(this._content?.get_preferred_height(-1)[1] ?? 0);
+            setClass(this._viewport, 'au-viewport-scroll', contentH > capPx);
+        } catch {}
+    }
+
+    _resolveRexSettling(runSeq, ok = true) {
+        if (!this._rexSettling || runSeq <= this._rexSettling.afterRun)
+            return;
+        this._rexSettling = ok ? null : {...this._rexSettling, unverified: true};
+    }
+
+    _rexUncertain() {
+        const s = this._rexSettling;
+        if (!s || this._actionBusy?.startsWith('rex-'))
+            return null;
+        if (s.unverified && !this._proc)
+            return 'unverified';
+        if (s.failed || s.unverified)
+            return 'checking';
+        return null;
+    }
+
+    _isRexStale() {
+        return this._stale || this._fromDisk || Boolean(this._lastError)
+            || !this._rexFetchedMono
+            || (GLib.get_monotonic_time() - this._rexFetchedMono) > REX_STALE_US;
+    }
+
+    _setRexOpacity(opacity, animate = false) {
+        if (!this._rexHost)
+            return;
+        const val = opacity === DIM ? REX_DIM : opacity;
+        this._rexHost.remove_all_transitions();
+        if (animate && this.menu.isOpen)
+            this._rexHost.ease({opacity: val, duration: 160, mode: EASE_OUT});
+        else
+            this._rexHost.opacity = val;
+    }
+
+    _setContentOpacity(opacity, animate = false) {
+        this._content.remove_all_transitions();
+        if (animate && this.menu.isOpen)
+            this._content.ease({opacity, duration: 160, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+        else
+            this._content.opacity = opacity;
+        this._setRexOpacity(opacity, animate);
+    }
+
+    _disarmAll() {
+        for (const disarm of [...this._armed.keys()])
+            disarm();
+        this._armed.clear();
+    }
+
+    _disarmGroup(group) {
+        for (const [disarm, g] of [...this._armed.entries()]) {
+            if (g === group)
+                disarm();
+        }
     }
 
     // ---------- menu lifecycle ----------
@@ -1451,13 +1837,13 @@ const AgentUsageIndicator = GObject.registerClass({
         if (this._destroyed)
             return;
         if (open) {
+            this._fitViewport();
             if (this._data) {
                 // Instant: the last snapshot is already rendered; dim it unless a run already delivered frames.
                 this._updateLive();
                 if (!this._proc || this._runFrames === 0) {
                     this._stale = true;
-                    this._content.remove_all_transitions();
-                    this._content.opacity = DIM;
+                    this._setContentOpacity(DIM);
                 }
             }
             this._startTick();
@@ -1465,18 +1851,24 @@ const AgentUsageIndicator = GObject.registerClass({
         } else {
             this._stopTick();
             // A warning armed before the menu closed must not carry over to the next open.
-            for (const disarm of [...this._armed])
-                disarm();
-            if (this._actionMsg && this._actionMsg.level !== 'busy') {
-                this._actionMsg = null;
-                this._actionErr = null;
+            this._disarmAll();
+            if (this._rexExpanded) {
+                this._rexExpanded = false;
+                this._renderRex();
             }
+            this._queuedRecheck = false;
+            if (this._actionMsg && this._actionMsg.level !== 'busy') {
+                this._actionErr = null;
+                if (!this._rexSettling)
+                    this._actionMsg = null;
+            }
+            if (!this._rexSettling && !this._actionBusy?.startsWith('rex-'))
+                this._rexErr = null;
             for (const r of this._allRings())
                 r.ring.finish();
-            this._content.remove_all_transitions();
             this._content.translation_x = 0;
             this._content.translation_y = 0;
-            this._content.opacity = this._stale ? DIM : 255;
+            this._setContentOpacity(this._stale ? DIM : 255);
         }
         this._syncAnimations();
     }
@@ -1546,13 +1938,20 @@ const AgentUsageIndicator = GObject.registerClass({
         if (this._destroyed)
             return;
         if (this._proc) {
+            if (this._rexSettling && this._runSeq <= this._rexSettling.afterRun)
+                this._queuedRecheck = true;
             this._syncAnimations();
             return;
         }
+        const runSeq = ++this._runSeq;
+        // A new post-action run supersedes any pending delayed recheck timer so we never run twice.
+        if (this._recheckId) {
+            GLib.source_remove(this._recheckId);
+            this._recheckId = 0;
+        }
         if (this._data && !this._stale) {
             this._stale = true;
-            this._content.remove_all_transitions();
-            this._content.ease({opacity: DIM, duration: 160, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+            this._setContentOpacity(DIM, true);
         }
         if (!GLib.file_test(COLLECTOR, GLib.FileTest.IS_EXECUTABLE)) {
             this._fail('Collector not found', `Expected an executable at ${tildify(COLLECTOR)}.`);
@@ -1588,6 +1987,8 @@ const AgentUsageIndicator = GObject.registerClass({
             return GLib.SOURCE_REMOVE;
         });
         this._syncAnimations();
+        if (this._rexSettling)
+            this._renderRex();
 
         const finish = error => {
             try {
@@ -1600,20 +2001,27 @@ const AgentUsageIndicator = GObject.registerClass({
             this._clearWatchdog();
             if (error instanceof GLib.Error && error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
                 return;
-            if (this._actionMsg?.level === 'ok')
+            if (this._actionMsg?.level === 'ok' && !this._rexSettling)
                 this._actionMsg = null; // the re-check after a fix is done (success or failure)
             if (complete) {
                 if (this._stale) {
                     this._stale = false;
-                    this._content.remove_all_transitions();
                     this._content.translation_x = 0;
                     this._content.translation_y = 0;
-                    this._content.opacity = 255;
+                    this._setContentOpacity(255);
                 }
                 this._fetchSecs = elapsed();
+                if (this._rexSettling)
+                    this._renderRex();
                 this._syncAnimations();
+                if (this._queuedRecheck && this.menu.isOpen) {
+                    this._queuedRecheck = false;
+                    this._refresh();
+                }
                 return;
             }
+            const requeue = this._queuedRecheck && this.menu.isOpen;
+            this._queuedRecheck = false;
             // Parts that never arrived keep their saved values, no longer marked as loading.
             if (frames && this._pending.size) {
                 this._pending = new Set();
@@ -1632,6 +2040,8 @@ const AgentUsageIndicator = GObject.registerClass({
                 this._fail('Could not read usage data', status
                     ? `The collector exited with status ${status}.` : 'The collector printed nothing.');
             }
+            if (requeue && !this._destroyed && this.menu.isOpen)
+                this._refresh();
         };
 
         const next = () => lines.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (s, res) => {
@@ -1668,7 +2078,7 @@ const AgentUsageIndicator = GObject.registerClass({
                 const pending = Array.isArray(data.pending) ? data.pending.map(p => `${p}`) : [];
                 try {
                     this._fromDisk = false;
-                    this._accept(data, elapsed(), pending);
+                    this._accept(data, elapsed(), pending, null, runSeq);
                     frames++;
                     complete = pending.length === 0;
                 } catch (e) {
@@ -1692,10 +2102,11 @@ const AgentUsageIndicator = GObject.registerClass({
 
     // One frame: a whole snapshot plus the parts in it that are still loading (shown with their
     // saved values, dimmed). The first frame of a run slides in; later ones patch in place.
-    _accept(data, secs, pending = [], reason = null) {
+    _accept(data, secs, pending = [], reason = null, runSeq = 0) {
         const before = this._pending;
         this._pending = new Set(pending);
         this._freshened = new Set([...before].filter(p => !this._pending.has(p)));
+        const firstFrame = this._runFrames === 0;
         this._data = data;
         this._fetchedAt = num(data.generated_at) || nowS();
         this._fetchSecs = secs;
@@ -1705,17 +2116,39 @@ const AgentUsageIndicator = GObject.registerClass({
             const d = data[t.key];
             this._models[t.key] = d && typeof d === 'object' ? buildModel(t.key, d, this._pending) : null;
         }
+        const liveRun = reason !== 'init';
+        const rexUnreadable = data.rex?.state === 'unreadable';
+        if (liveRun) {
+            if (rexUnreadable) {
+                if (this._rexSettling)
+                    this._resolveRexSettling(runSeq, false);
+                else if (this._rexModel)
+                    this._rexSettling = {id: null, afterRun: 0, failed: false, unverified: true};
+                if (this._actionMsg?.level === 'ok' && this._rexSettling?.unverified)
+                    this._actionMsg = null;
+            } else {
+                this._resolveRexSettling(runSeq, true);
+                if (!this._rexSettling && (firstFrame || this._freshened.has('rex.live')))
+                    this._rexFetchedMono = GLib.get_monotonic_time();
+            }
+        }
+        if (!rexUnreadable)
+            this._rexModel = rexModel(data.rex);
         this._stale = false;
         this._render(reason ?? (this._runFrames++ === 0 ? 'data' : 'patch'));
     }
 
     _fail(title, detail) {
         this._lastError = {title, detail, at: nowS()};
+        this._resolveRexSettling(this._runSeq, false);
+        if (this._actionMsg?.level === 'ok' && (!this._rexSettling || this._rexSettling.unverified))
+            this._actionMsg = null;
         if (this._data) {
             // Keep showing the last good snapshot; the footer says it is old.
             this._stale = false;
-            this._content.remove_all_transitions();
-            this._content.ease({opacity: 255, duration: 160, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+            this._setContentOpacity(255, true);
+            this._syncStatusMarks();
+            this._renderRex();
             this._syncAnimations();
         } else {
             this._render('error');
@@ -1743,6 +2176,8 @@ const AgentUsageIndicator = GObject.registerClass({
                     this._pages[t.key].box.visible = t.key === tab.key;
             }
             this._renderPage(tab, reason, built);
+            if (reason !== 'tab')
+                this._renderRex();
         }
         this._updateLive();
         this._animateIn(reason, dir, built);
@@ -1766,6 +2201,9 @@ const AgentUsageIndicator = GObject.registerClass({
         for (const p of Object.values(this._pages))
             p.box.destroy();
         this._pages = {};
+        this._rexModel = null;
+        this._rexExpanded = false;
+        this._renderRex();
         this._clearState();
         const box = vbox(`au-content au-${this._tab}`, {x_expand: true});
         if (this._lastError)
@@ -1897,6 +2335,7 @@ const AgentUsageIndicator = GObject.registerClass({
         c.remove_all_transitions();
         c.translation_x = 0;
         c.translation_y = 0;
+        this._setRexOpacity(target, open && (reason === 'data' || reason === 'patch' || reason === 'error'));
         if (open && reason === 'tab') {
             c.opacity = 0;
             c.translation_x = 24 * dir;
@@ -1935,6 +2374,13 @@ const AgentUsageIndicator = GObject.registerClass({
                 }
             }
         }
+        for (const fn of this._rexLive) {
+            try {
+                fn(now);
+            } catch (e) {
+                logError(e, 'agent-usage: rex live update');
+            }
+        }
         this._updateFooter(now);
     }
 
@@ -1954,7 +2400,9 @@ const AgentUsageIndicator = GObject.registerClass({
                 setLevel(dot, lv);
         }
         // Panel badge: the worst state seen in the last snapshot (it only changes on a fetch).
-        const lv = worst(Object.values(levels).filter(Boolean));
+        // Rex adds to the panel badge only for real breakage (failed, crash loop, Tailscale sign-in, unverified).
+        const rexLv = this._rexSettling?.unverified ? 'warn' : (this._rexModel?.panelLevel ?? 'ok');
+        const lv = worst([...Object.values(levels).filter(Boolean), rexLv]);
         this._badge.visible = lv === 'warn' || lv === 'bad';
         if (this._badge.visible)
             setLevel(this._badge, lv);
@@ -1978,12 +2426,22 @@ const AgentUsageIndicator = GObject.registerClass({
         let text = '';
         let tone = null; // busy | ok | warn
         const note = this._actionMsg;
-        if (note?.level === 'busy' || (note && !this._proc)) {
+        if (note?.level === 'busy') {
             text = note.text;
-            tone = {busy: 'busy', ok: 'ok', bad: 'warn'}[note.level];
+            tone = 'busy';
         } else if (this._proc) {
             text = this._data ? 'Updating…' : 'Loading…';
             tone = 'busy';
+        } else if (this._rexSettling?.unverified) {
+            text = note?.level === 'bad'
+                ? `${note.text} · Rex unverified`
+                : this._lastError
+                    ? `${this._lastError.title} · Rex unverified`
+                    : 'Rex status unverified';
+            tone = 'warn';
+        } else if (note) {
+            text = note.text;
+            tone = {ok: 'ok', bad: 'warn'}[note.level];
         } else if (this._fromDisk && this._data) {
             text = `Saved ${fmtClock(this._fetchedAt)} · opens update it`;
         } else if (this._lastError && this._data) {
@@ -2001,6 +2459,261 @@ const AgentUsageIndicator = GObject.registerClass({
         setText(s, text);
         for (const t of ['busy', 'ok', 'warn'])
             setClass(s, `au-footer-${t}`, t === tone);
+    }
+
+    // ---------- shared Rex terminal server dock ----------
+
+    _toggleRex() {
+        if (this._destroyed || !this._rexModel)
+            return;
+        if (this._rexExpanded)
+            this._disarmGroup('rex');
+        this._rexExpanded = !this._rexExpanded;
+        this._renderRex(true);
+        this._updateLive();
+    }
+
+    _syncRexTabPill() {
+        if (!this._rexTabPill || !this._rexModel)
+            return;
+        const tab = TAB_BY_KEY[this._tab];
+        const count = this._rexModel.byTool?.[this._tab] ?? 0;
+        const uncertain = this._rexUncertain();
+        const show = !uncertain && !this._rexExpanded && count > 0 && Boolean(tab);
+        this._rexTabPill.visible = show;
+        if (this._rexToggle) {
+            this._rexToggle.accessible_name = uncertain === 'unverified' ? 'Rex: Status unverified'
+                : uncertain === 'checking' ? 'Rex: Checking'
+                : show ? `${this._rexModel.accessibleName}, ${count} ${tab.name} ${plural(count, 'pane')}`
+                : this._rexModel.accessibleName;
+        }
+        if (!show)
+            return;
+        for (const t of TABS)
+            setClass(this._rexTabPill, `au-rex-tool-${t.key}`, t.key === this._tab);
+        this._rexTabPillIcon.gicon = this._icons[this._tab];
+        this._rexTabPillIcon.fallback_icon_name = tab.fallbackIcons[0];
+        setText(this._rexTabPillCount, `${count}`);
+    }
+
+    _renderRex(animateDrawer = false) {
+        const m = this._rexModel;
+        if (!m) {
+            if (this._rexKey !== null) {
+                this._disarmGroup('rex');
+                this._rexKey = null;
+                this._rexLive = [];
+                this._rexButtons.clear();
+                this._rexToggle = null;
+                this._rexTabPill = null;
+                this._rexTabPillIcon = null;
+                this._rexTabPillCount = null;
+                this._rexHost.destroy_all_children();
+                this._rexHost.visible = false;
+                this._fitViewport();
+            }
+            return;
+        }
+        const rexErr = this._rexErr;
+        const rexBusy = this._actionBusy?.startsWith('rex-') ? this._actionBusy : null;
+        const rexOp = rexBusy ?? this._rexSettling?.id ?? null;
+        const uncertain = this._rexUncertain(); // null | 'checking' | 'unverified'
+        const buttonsDisabled = Boolean(this._actionBusy || this._rexSettling);
+        const key = JSON.stringify([m, this._rexExpanded, rexBusy, rexOp, uncertain, rexErr, buttonsDisabled]);
+        if (key === this._rexKey) {
+            this._syncRexTabPill();
+            return;
+        }
+        let focusKey = null;
+        const curFocus = global.stage?.get_key_focus?.() ?? null;
+        if (curFocus) {
+            if (curFocus === this._rexToggle) {
+                focusKey = 'toggle';
+            } else {
+                for (const [id, btn] of this._rexButtons.entries()) {
+                    if (curFocus === btn) {
+                        focusKey = id;
+                        break;
+                    }
+                }
+            }
+        }
+        this._disarmGroup('rex');
+        this._rexKey = key;
+        this._rexLive = [];
+        this._rexButtons.clear();
+        this._rexHost.destroy_all_children();
+        this._rexHost.visible = true;
+
+        const level = uncertain ? 'warn' : m.level;
+        const dock = vbox(`au-rex-dock au-level-${level}`, {x_expand: true});
+        const busyText = uncertain === 'unverified' ? 'Status unverified'
+            : uncertain === 'checking' ? 'Checking…'
+            : rexOp === 'rex-start' ? 'Starting…'
+            : rexOp === 'rex-restart' ? 'Restarting…'
+            : rexOp === 'rex-stop' ? 'Stopping…' : null;
+        const summary = label(busyText ?? m.summary, 'au-rex-summary', {x_expand: true});
+        summary.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        const pillIcon = new St.Icon({style_class: 'au-rex-tool-icon', y_align: ALIGN.CENTER});
+        const pillCount = label('', 'au-rex-tool-count', {y_align: ALIGN.CENTER});
+        const tabPill = add(hbox('au-rex-tool au-rex-tab-pill', {y_align: ALIGN.CENTER, visible: false}), pillIcon, pillCount);
+        this._rexTabPill = tabPill;
+        this._rexTabPillIcon = pillIcon;
+        this._rexTabPillCount = pillCount;
+        const chev = new St.Icon({
+            icon_name: this._rexExpanded ? 'pan-down-symbolic' : 'pan-end-symbolic',
+            style_class: 'au-rex-chevron', y_align: ALIGN.CENTER,
+        });
+        const toggleInner = add(hbox('au-rex-head', {x_expand: true, y_align: ALIGN.CENTER}),
+            new St.Icon({gicon: this._icons.rex, style_class: 'au-rex-icon', fallback_icon_name: REX_ICON.fallbackIcons[0], y_align: ALIGN.CENTER}),
+            label('Rex', 'au-rex-title', {y_align: ALIGN.CENTER}),
+            blank(`au-rex-dot au-level-${level}`, {y_align: ALIGN.CENTER}),
+            summary,
+            tabPill,
+            chev);
+        const toggle = new St.Button({
+            child: toggleInner,
+            style_class: this._rexExpanded ? 'au-rex-toggle au-rex-open' : 'au-rex-toggle',
+            x_expand: true, can_focus: true,
+            accessible_name: m.accessibleName,
+        });
+        toggle.add_accessible_state(Atk.StateType.EXPANDABLE);
+        if (this._rexExpanded)
+            toggle.add_accessible_state(Atk.StateType.EXPANDED);
+        toggle.connect('clicked', () => this._toggleRex());
+        this._rexToggle = toggle;
+        dock.add_child(toggle);
+        this._syncRexTabPill();
+
+        if (this._rexExpanded) {
+            const drawer = vbox('au-rex-drawer', {x_expand: true});
+
+            if (uncertain) {
+                drawer.add_child(wrapped(
+                    uncertain === 'unverified'
+                        ? 'Could not verify current status. Click Refresh to check again.'
+                        : 'Checking current Rex status…',
+                    uncertain === 'unverified' ? 'au-rex-ts-warn' : 'au-rex-note'));
+                if (rexErr)
+                    drawer.add_child(wrapped(rexErr.text, 'au-action-error'));
+            } else {
+                // Live uptime + pane count (omitted when header already shows panes) + per-AI-provider badges.
+                const showDrawerPanes = m.sessions !== null && m.terminals !== null && m.terminals > m.sessions;
+                const hasUp = m.since !== null || showDrawerPanes;
+                if (hasUp || m.toolEntries.length || m.updatePending) {
+                    const meta = hbox('au-rex-meta', {x_expand: true, y_align: ALIGN.CENTER});
+                    if (hasUp) {
+                        const up = label('', 'au-rex-meta-text', {x_expand: true});
+                        const renderMeta = now => {
+                            const parts = [];
+                            if (m.since !== null)
+                                parts.push(`Up ${fmtDuration(now - m.since)}`);
+                            if (showDrawerPanes)
+                                parts.push(`${m.terminals} ${plural(m.terminals, 'pane')}`);
+                            setText(up, parts.join(' · '));
+                        };
+                        renderMeta(nowS());
+                        this._rexLive.push(renderMeta);
+                        meta.add_child(up);
+                    }
+                    if (m.toolEntries.length) {
+                        const tools = hbox('au-rex-tools', {y_align: ALIGN.CENTER, x_expand: !hasUp});
+                        for (const t of m.toolEntries) {
+                            const pill = add(hbox(`au-rex-tool au-rex-tool-${t.key}`, {y_align: ALIGN.CENTER}),
+                                new St.Icon({gicon: this._icons[t.key], style_class: 'au-rex-tool-icon', fallback_icon_name: TAB_BY_KEY[t.key].fallbackIcons[0]}),
+                                label(`${t.count}`, 'au-rex-tool-count'));
+                            tools.add_child(pill);
+                        }
+                        meta.add_child(tools);
+                    }
+                    if (m.updatePending)
+                        meta.add_child(label('Update ready', 'au-tag au-level-warn'));
+                    drawer.add_child(meta);
+                }
+
+                if (m.note)
+                    drawer.add_child(wrapped(m.note, 'au-rex-note'));
+                if (m.statusHint) {
+                    const hintText = label(m.statusHint, 'au-rex-hint-text', {x_expand: true});
+                    hintText.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+                    const hintBox = add(hbox('au-rex-addr', {x_expand: true, y_align: ALIGN.CENTER}), hintText);
+                    const copyHint = this._copyButton(m.statusHint, 'Copy Rex status-socket flag');
+                    copyHint.add_style_class_name('au-rex-copy');
+                    this._rexButtons.set('rex-hint-copy', copyHint);
+                    drawer.add_child(add(hbox('au-rex-addr-row', {x_expand: true}), hintBox, copyHint));
+                }
+
+                // Tailscale status / validated address with one-click copy or sign-in link.
+                if (m.httpsUrl && m.httpsHost) {
+                    const addrText = label(m.httpsHost, 'au-rex-addr-text', {x_expand: true});
+                    addrText.clutter_text.ellipsize = Pango.EllipsizeMode.MIDDLE;
+                    const addrBox = add(hbox('au-rex-addr', {x_expand: true, y_align: ALIGN.CENTER}),
+                        new St.Icon({icon_name: 'channel-secure-symbolic', style_class: 'au-rex-addr-icon', y_align: ALIGN.CENTER}),
+                        addrText);
+                    const copy = this._copyButton(m.httpsUrl, 'Copy Rex Tailscale address');
+                    copy.add_style_class_name('au-rex-copy');
+                    this._rexButtons.set('rex-copy', copy);
+                    drawer.add_child(add(hbox('au-rex-addr-row', {x_expand: true}), addrBox, copy));
+                } else if (m.tsState === 'needs_login') {
+                    drawer.add_child(wrapped('Sign in to Tailscale for phone & iPad access.', 'au-rex-ts-warn'));
+                    if (m.loginUrl) {
+                        const loginInner = add(hbox('au-rex-btn-inner', {x_align: ALIGN.CENTER}),
+                            new St.Icon({icon_name: 'send-to-symbolic', style_class: 'au-rex-btn-icon', y_align: ALIGN.CENTER}),
+                            label('Sign in to Tailscale…', 'au-rex-btn-label', {y_align: ALIGN.CENTER}));
+                        const loginBtn = new St.Button({
+                            child: loginInner, style_class: 'au-rex-btn au-rex-btn-warn',
+                            can_focus: true, x_align: ALIGN.START, accessible_name: 'Sign in to Tailscale',
+                        });
+                        loginBtn.connect('clicked', () => this._openUri(m.loginUrl));
+                        this._rexButtons.set('rex-login', loginBtn);
+                        drawer.add_child(loginBtn);
+                    }
+                } else if (m.tsState === 'needs_approval') {
+                    drawer.add_child(wrapped('Approve this device in Tailscale admin for remote access.', 'au-rex-ts-warn'));
+                } else if (m.tsState === 'pending') {
+                    drawer.add_child(wrapped('Local sessions ready · Tailscale HTTPS starting…', 'au-rex-note'));
+                }
+
+                // Start / Restart / Stop tactile controls sharing the common confirmation lifecycle.
+                if (m.actions.length) {
+                    const armNote = wrapped('', 'au-rex-confirm-note');
+                    armNote.visible = false;
+                    const row = hbox('au-rex-actions', {x_expand: true});
+                    for (const a of m.actions) {
+                        const tone = a.tone === 'primary' ? ' au-rex-btn-primary'
+                            : a.tone === 'danger' ? ' au-rex-btn-danger' : '';
+                        const btn = this._buildActionButton(a, {
+                            icon: a.icon,
+                            styleClass: `au-rex-btn${tone}`,
+                            armNote,
+                            group: 'rex',
+                            busyId: rexBusy,
+                            disabled: buttonsDisabled,
+                        });
+                        this._rexButtons.set(a.id, btn);
+                        row.add_child(btn);
+                    }
+                    drawer.add_child(row);
+                    drawer.add_child(armNote);
+                }
+                if (rexErr)
+                    drawer.add_child(wrapped(rexErr.text, 'au-action-error'));
+            }
+
+            dock.add_child(drawer);
+            if (animateDrawer && this.menu.isOpen && St.Settings.get().enable_animations) {
+                drawer.opacity = 0;
+                drawer.translation_y = -4;
+                drawer.ease({opacity: 255, translation_y: 0, duration: 160, mode: EASE_OUT});
+            }
+        }
+
+        this._rexHost.add_child(dock);
+        this._fitViewport();
+        if (focusKey && this.menu.isOpen) {
+            const target = focusKey === 'toggle' ? toggle : (this._rexButtons.get(focusKey) ?? toggle);
+            target?.grab_key_focus?.();
+        }
     }
 
     // ---------- tab content ----------
@@ -2062,7 +2775,7 @@ const AgentUsageIndicator = GObject.registerClass({
         };
         button.connect('clicked', () => {
             if (!armedId) {
-                this._armed.add(disarm);
+                this._armed.set(disarm, 'account');
                 button.label = 'Confirm';
                 button.add_style_class_name('au-button-armed');
                 warning.visible = true;
@@ -2362,10 +3075,10 @@ const AgentUsageIndicator = GObject.registerClass({
         return sec;
     }
 
-    _copyButton(text) {
+    _copyButton(text, accessibleName = 'Copy link') {
         const icon = new St.Icon({icon_name: 'edit-copy-symbolic', style_class: 'au-link-icon'});
         const b = new St.Button({
-            child: icon, style_class: 'au-link au-link-copy', can_focus: true, accessible_name: 'Copy link',
+            child: icon, style_class: 'au-link au-link-copy', can_focus: true, accessible_name: accessibleName,
         });
         let resetId = 0;
         b.connect('clicked', () => {
@@ -2431,40 +3144,74 @@ const AgentUsageIndicator = GObject.registerClass({
         return box;
     }
 
-    // A fix button. With `confirm`, the first click arms it (label turns into the warning) and a
-    // second click within CONFIRM_MS runs it.
+    // A fix/control button. With `confirm` (or dynamic `staleConfirm` when data is stale), the
+    // first click arms it and a second click within CONFIRM_MS runs it.
     _actionButton(a) {
-        const button = this._actionButtonOnly(a);
+        const button = this._buildActionButton(a);
         const err = this._actionErr?.id === a.id ? this._actionErr.text : null;
         if (!err)
             return button;
         return add(vbox('au-action-box', {x_expand: true}), button, wrapped(err, 'au-action-error'));
     }
 
-    _actionButtonOnly(a) {
-        const running = this._actionBusy === a.id;
-        const b = new St.Button({
-            label: running ? 'Working…' : a.label, style_class: 'au-row-action',
-            can_focus: true, x_align: ALIGN.START, reactive: !this._actionBusy, accessible_name: a.label,
-        });
-        if (this._actionBusy)
+    _buildActionButton(a, opts = {}) {
+        const busyId = opts.busyId ?? this._actionBusy;
+        const disabled = opts.disabled ?? Boolean(this._actionBusy);
+        const running = busyId === a.id;
+        let lbl = null;
+        let b;
+        if (opts.icon) {
+            const icon = new St.Icon({icon_name: opts.icon, style_class: 'au-rex-btn-icon', y_align: ALIGN.CENTER});
+            lbl = label(running ? 'Working…' : a.label, 'au-rex-btn-label', {y_align: ALIGN.CENTER});
+            b = new St.Button({
+                child: add(hbox('au-rex-btn-inner', {x_align: ALIGN.CENTER}), icon, lbl),
+                style_class: opts.styleClass ?? 'au-rex-btn',
+                can_focus: true, reactive: !disabled, accessible_name: a.label,
+            });
+        } else {
+            b = new St.Button({
+                label: running ? 'Working…' : a.label,
+                style_class: opts.styleClass ?? 'au-row-action',
+                can_focus: true, x_align: ALIGN.START, reactive: !disabled, accessible_name: a.label,
+            });
+        }
+        if (disabled)
             b.add_style_pseudo_class('insensitive');
+        const setBtnText = s => (lbl ? setText(lbl, s) : (b.label = s));
         let armedId = 0;
         const disarm = () => {
             this._armed.delete(disarm);
             if (armedId)
                 GLib.source_remove(armedId);
             armedId = 0;
-            b.label = a.label;
+            setBtnText(a.label);
+            b.accessible_name = a.label;
             b.remove_style_class_name('au-row-action-armed');
+            if (opts.armNote) {
+                opts.armNote.visible = false;
+                if (opts.group === 'rex')
+                    this._fitViewport();
+            }
         };
         b.connect('clicked', () => {
-            if (this._actionBusy)
+            if (this._actionBusy || (opts.group === 'rex' && this._rexSettling))
                 return;
-            if (a.confirm && !armedId) {
-                this._armed.add(disarm);
-                b.label = a.confirm;
+            const rexConfirm = opts.group === 'rex' ? rexConfirmFor(this._rexModel, a, this._isRexStale()) : null;
+            const confirmText = rexConfirm ? rexConfirm.label : a.confirm;
+            const confirmNote = rexConfirm ? rexConfirm.note : a.confirmNote;
+            if (confirmText && !armedId) {
+                if (opts.group)
+                    this._disarmGroup(opts.group);
+                this._armed.set(disarm, opts.group ?? null);
+                setBtnText(confirmText);
+                b.accessible_name = `${a.label}: ${confirmText}`;
                 b.add_style_class_name('au-row-action-armed');
+                if (opts.armNote && confirmNote) {
+                    setText(opts.armNote, confirmNote);
+                    opts.armNote.visible = true;
+                    if (opts.group === 'rex')
+                        this._fitViewport();
+                }
                 armedId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CONFIRM_MS, () => {
                     armedId = 0;
                     disarm();
@@ -2484,57 +3231,86 @@ const AgentUsageIndicator = GObject.registerClass({
         return b;
     }
 
-    // Run a fix command (systemctl --user ...), then re-check once. The user clicked for this;
-    // nothing here repeats.
+    // Run a fix command (or sequential `steps` such as reset-failed + start), then re-check once.
+    // The user clicked for this; nothing here repeats.
     _runAction(a) {
-        let proc;
-        try {
-            proc = Gio.Subprocess.new(a.argv, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE);
-        } catch (e) {
-            const msg = e.message ?? `${e}`;
-            this._actionErr = {id: a.id, text: msg};
-            this._actionMsg = {text: `${a.label} failed: ${msg}`, level: 'bad'};
-            this._render('patch');
-            return;
-        }
+        const steps = Array.isArray(a.steps) && a.steps.length ? a.steps : [a.argv];
+        const isRex = a.id.startsWith('rex-');
         this._actionBusy = a.id;
-        this._actionErr = null;
+        if (isRex)
+            this._rexErr = null;
+        else
+            this._actionErr = null;
         this._actionMsg = {text: `${a.label}…`, level: 'busy'};
         this._render('patch');
-        proc.communicate_utf8_async(null, null, (p, res) => {
-            let ok = false;
-            let err = '';
-            try {
-                const [, , stderr] = p.communicate_utf8_finish(res);
-                ok = p.get_successful();
-                err = `${stderr ?? ''}`.trim().split('\n').pop() ?? '';
-            } catch (e) {
-                err = e.message ?? `${e}`;
-            }
+
+        const done = (ok, err) => {
             if (this._destroyed)
                 return;
             this._actionBusy = null;
-            this._actionErr = ok ? null : {id: a.id, text: err || 'The command failed.'};
+            // Every Rex control (including a failed Restart or Stop) can leave Rex in a new state,
+            // so always require one fresh post-command observation while keeping any error visible.
+            const errObj = ok ? null : {id: a.id, text: err || 'The command failed.'};
+            if (isRex) {
+                this._rexErr = errObj;
+                this._rexSettling = {id: a.id, afterRun: this._runSeq, failed: !ok, unverified: false};
+            } else {
+                this._actionErr = errObj;
+            }
             this._actionMsg = ok
                 ? {text: `${a.done} · checking…`, level: 'ok'}
                 : {text: `${a.label} failed`, level: 'bad'};
             this._render('patch');
-            if (ok)
-                this._recheckLater();
-        });
+            if (ok || isRex)
+                this._recheckLater(a.recheckMs ?? RECHECK_MS);
+        };
+
+        const runStep = idx => {
+            let proc;
+            try {
+                proc = Gio.Subprocess.new(steps[idx], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE);
+            } catch (e) {
+                done(false, e.message ?? `${e}`);
+                return;
+            }
+            proc.communicate_utf8_async(null, null, (p, res) => {
+                let ok = false;
+                let err = '';
+                try {
+                    const [, , stderr] = p.communicate_utf8_finish(res);
+                    ok = p.get_successful();
+                    err = `${stderr ?? ''}`.trim().split('\n').pop() ?? '';
+                } catch (e) {
+                    err = e.message ?? `${e}`;
+                }
+                if (this._destroyed)
+                    return;
+                if (ok && idx + 1 < steps.length) {
+                    runStep(idx + 1);
+                    return;
+                }
+                done(ok, err);
+            });
+        };
+        runStep(0);
     }
 
-    _recheckLater() {
+    _recheckLater(ms = RECHECK_MS) {
         if (this._recheckId)
             GLib.source_remove(this._recheckId);
-        this._recheckId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RECHECK_MS, () => {
+        this._recheckId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._recheckId = 0;
             if (this._destroyed)
                 return GLib.SOURCE_REMOVE;
-            if (this.menu.isOpen)
-                this._refresh();
-            else
+            if (this.menu.isOpen) {
+                if (this._proc)
+                    this._queuedRecheck = true;
+                else
+                    this._refresh();
+            } else if (!this._rexSettling) {
+                // Keep `_rexSettling` and any command error until a post-action refresh runs on the next open.
                 this._actionMsg = null;
+            }
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -2625,6 +3401,17 @@ const AgentUsageIndicator = GObject.registerClass({
     _onDestroyed() {
         this._destroyed = true;
         this._armed.clear();
+        this._rexLive = [];
+        this._rexModel = null;
+        this._rexKey = null;
+        this._rexSettling = null;
+        this._rexErr = null;
+        this._rexButtons.clear();
+        this._rexToggle = null;
+        this._rexTabPill = null;
+        this._rexTabPillIcon = null;
+        this._rexTabPillCount = null;
+        this._queuedRecheck = false;
         try {
             this._appLink?.unexport();
         } catch {}
@@ -2634,6 +3421,9 @@ const AgentUsageIndicator = GObject.registerClass({
         this._overviewId = 0;
         this._stopTick();
         this._clearWatchdog();
+        if (this._fitId)
+            GLib.source_remove(this._fitId);
+        this._fitId = 0;
         if (this._recheckId)
             GLib.source_remove(this._recheckId);
         this._recheckId = 0;

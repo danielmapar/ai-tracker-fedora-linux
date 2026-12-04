@@ -7,7 +7,7 @@
 # Output: verify/out-e2e/ (one screenshot per test, e2e-results.json, checks.txt, shell.log).
 set -u
 V=$(cd "$(dirname "$0")" && pwd)
-OUT=$V/out-e2e
+OUT=${AU_OUT_DIR:-$V/out-e2e}
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png "$OUT/e2e-results.json" "$OUT/checks.txt"
 AU_HARNESS="$V/e2e/widget-e2e.js" AU_OUT_DIR="$OUT" AU_TIMEOUT=600 AU_EXTRA_SCENARIOS="${1:-}" \

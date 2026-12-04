@@ -34,7 +34,7 @@ async function shotActor(name, actor, pad = 12) {
 
 // Depth-first search for a visible St.Button whose label (or accessible name) matches.
 function findButton(actor, re) {
-    if (actor instanceof St.Button && actor.visible) {
+    if (actor instanceof St.Button && actor.mapped) {
         const text = `${actor.label ?? ''} ${actor.accessible_name ?? ''}`;
         if (re.test(text))
             return actor;
@@ -176,7 +176,7 @@ export default class HarnessExtension extends Extension {
         ind.destroy(); await sleep(300);
         GLib.unlink(`${HOME}/.cache/agent-usage/last-snapshot.json`);
         GLib.mkdir_with_parents(`${this.path}/icons`, 0o755);
-        for (const f of ['agent-usage-symbolic.svg', 'claude-symbolic.svg', 'codex-symbolic.svg', 'gemini-symbolic.svg'])
+        for (const f of ['agent-usage-symbolic.svg', 'claude-symbolic.svg', 'codex-symbolic.svg', 'gemini-symbolic.svg', 'rex-symbolic.svg'])
             Gio.File.new_for_path(`${HOME}/icons-src/${f}`).copy(Gio.File.new_for_path(`${this.path}/icons/${f}`), Gio.FileCopyFlags.OVERWRITE, null, null);
         ind = await this._load('?v=2');
         instrument(ind);
@@ -206,6 +206,38 @@ export default class HarnessExtension extends Extension {
         await sleep(1600); await shotActor('34-refresh-done', menu()); close();
         setScenario('heavy', 0.2); await allTabs('35-heavy-icons', 1300);
         await shotActor('35-panel-badge-icons', Main.panel.statusArea[`${this.uuid}?v=3`], 6);
+
+        // 7b. shared Rex terminal server dock (collapsed, expanded, armed, standby, stopped, login, failed)
+        setScenario('rex-running', 0.15);
+        open(); await sleep(1100); await shotActor('36-rex-collapsed-claude', menu());
+        tab('codex'); await sleep(600); await shotActor('36b-rex-collapsed-codex', menu());
+        tab('claude'); await sleep(350);
+        ind._rexToggle?.emit('clicked', 1); await sleep(400); await shotActor('37-rex-expanded', menu());
+        check(ind._rexExpanded && ind._rexHost.visible, 'Rex dock expands cleanly');
+        const rexRestart = findButton(menu(), /\bRestart\b/);
+        rexRestart?.emit('clicked', 1); await sleep(200); await shotActor('38-rex-armed', menu());
+        close(); await sleep(250);
+
+        setScenario('rex-running-passive', 0.15);
+        open(); await sleep(900); ind._rexToggle?.emit('clicked', 1); await sleep(350);
+        await shotActor('37b-rex-passive', menu()); close(); await sleep(250);
+
+        setScenario('rex-standby', 0.15);
+        open(); await sleep(900); ind._rexToggle?.emit('clicked', 1); await sleep(350);
+        await shotActor('39-rex-standby', menu()); close(); await sleep(250);
+
+        setScenario('rex-stopped', 0.15);
+        open(); await sleep(900); ind._rexToggle?.emit('clicked', 1); await sleep(350);
+        await shotActor('40-rex-stopped', menu()); close(); await sleep(250);
+
+        setScenario('rex-login', 0.15);
+        open(); await sleep(900); ind._rexToggle?.emit('clicked', 1); await sleep(350);
+        await shotActor('41-rex-login', menu()); close(); await sleep(250);
+
+        setScenario('rex-failed', 0.15);
+        open(); await sleep(900); ind._rexToggle?.emit('clicked', 1); await sleep(350);
+        await shotActor('42-rex-failed', menu()); close(); await sleep(250);
+
         // 8. destroy while a stream is in flight
         setScenario('stream'); open(); await sleep(300); ind.destroy(); await sleep(1500);
         log('destroy-in-flight ok');

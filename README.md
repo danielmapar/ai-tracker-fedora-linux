@@ -25,6 +25,10 @@ It fetches only when you open it, never in the background.
   - Codex: today, the last 7 days and lifetime.
 - **Remote access**: health of the Claude Remote Control server, the Codex background service and the
   Antigravity Remote Control daemon, with today's up-time and drops on a timeline.
+- **Rex server dock** *(when installed)*: a compact shared strip beneath the provider card showing
+  whether the local Rex terminal server is running, on standby, or stopped, active panes and
+  per-provider AI tool badges, optional live session count and Tailscale HTTPS address, and
+  **Start / Restart / Stop** controls (asking twice whenever active sessions or panes would be ended).
 - **One-click fixes**: start or restart a service or daemon, or replace a stray Codex server. Anything
   that would end running sessions asks twice.
 - **Fast**: opens instantly with the last numbers, then streams in fresh ones. The first frame takes under
@@ -72,6 +76,22 @@ echo '{"claude_live_limits": true}' > ~/.config/ai-tracker/config.json
 covers keeping them up through crashes and reboots. `./install.sh --workers` installs the Claude and
 Codex systemd units it describes, without switching them on (`agy remote-control start` registers
 Antigravity's own unit).
+
+### Live Rex status (optional)
+
+When Rex runs under `rex.socket`, the collector stays strictly passive (never touching the activation
+socket) and shows unit state, uptime, pane count, and per-provider AI tool badges. To also show live
+session count, Tailscale HTTPS address (with one-click copy), and Tailscale sign-in prompts with zero
+socket-activation risk, append `--extra-listen unix://%t/rex/status.sock` to your existing `ExecStart`
+line via `systemctl --user edit rex.service` (keeping any flags you already pass, such as `--tailscale`):
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/rex server run --log-format text --extra-listen unix://%t/rex/status.sock
+```
+
+Include any flags you already pass (for example `--tailscale`), then reload and restart Rex (`systemctl --user daemon-reload && systemctl --user restart rex.service`) for the change to take effect on the next start.
 
 > While they run, anyone signed in to your Claude, ChatGPT or Google account can start work on this
 > computer.

@@ -41,6 +41,11 @@
   the menu cancels a pending second click.
 - **Top-bar dot.** Amber or red when the last check found a problem. At login it comes from the saved
   snapshot, without a fetch.
+- **Shared Rex server dock** *(shown only when `rex.service` / `rex.socket` or a running `rex server run`
+  is present)*. A single collapsible strip below the active provider tab showing Rex's live state,
+  session/pane counts, per-provider AI tool badges, validated Tailscale `*.ts.net` address (with copy),
+  and **Start / Restart / Stop** controls. Restart and Stop require a second click whenever active
+  sessions or AI tools are running; closing the drawer or menu cancels an armed click.
 
 ## Layout
 
@@ -122,6 +127,7 @@ The widget is a GNOME Shell extension, and GNOME runs at most one copy of an ext
 | Gemini account, plan, limits, credits | Antigravity login in the session keyring (`secret-tool lookup service gemini username antigravity`, or `~/.gemini/antigravity-cli/settings.json` API-key mode) + Code Assist `loadCodeAssist` and `retrieveUserQuotaSummary` (with `retrieveUserQuota` fallback — same endpoints `agy`'s `/usage` calls for both 5-hour and weekly Gemini and Claude & GPT windows; can be turned off with `"gemini_live_limits": false` in `~/.config/ai-tracker/config.json`) |
 | Gemini tokens today | transcripts under `~/.gemini/antigravity-cli/brain/**/.system_generated/logs/transcript.jsonl`, scanned incrementally |
 | Gemini remote daemon & sessions | `antigravity-cli-daemon.service` and its journal (`agy remote-control`), plus running interactive `agy` terminal sessions in `/proc` |
+| Rex terminal server *(optional)* | `rex.service` and `rex.socket` (batched in the same `systemctl --user show`), its delegated cgroup `terminal-*` subdirs, running AI CLIs inside Rex panes from the `/proc` scan, and (strictly over a non-activating Rex-owned socket: `--extra-listen unix://…`, or `server.sock` only when `rex.socket` is confirmed absent or masked-and-inactive) an asynchronous read-only `server.status` WebSocket call (`rex.control.v1`) bounded by a single 50 ms monotonic deadline |
 
 ## Privacy and safety
 
@@ -130,7 +136,15 @@ The widget is a GNOME Shell extension, and GNOME runs at most one copy of an ext
   - for unusual Claude login setups it asks `claude auth status`;
   - for Gemini (Antigravity) it reads the session keyring via `secret-tool lookup`;
   - when the Codex background service is not running, it asks a private, short-lived
-    `codex app-server` and stops it right after.
+    `codex app-server` and stops it right after;
+  - for Rex, it **never** connects to any systemd socket-activation listener (`rex/server.sock` or
+    any `rex.socket` `Listen=` path) whenever `rex.socket` is installed and usable, eliminating any
+    activation race. Live RPC (`session_count`, Tailscale HTTPS address) streams asynchronously as
+    `rex.live` (so Frame 1 never blocks) using only a separate Rex-owned
+    `--extra-listen unix://%t/rex/status.sock` listener, or `server.sock` only when `rex.socket` is
+    confirmed absent or masked-and-inactive. Otherwise passive unit state, cgroup pane count, and
+    AI-tool badges are shown with zero socket connects. Any transient Tailscale `login_url` is
+    redacted in place before writing `last-snapshot.json`.
 - **Claude & Gemini tokens.** With live Claude limits off (the default), the collector never keeps the
   Claude token: it only checks that a login exists. With live limits on (opt-in for Claude; on by
   default for Gemini unless `"gemini_live_limits": false`), each access token goes only in the
@@ -152,7 +166,7 @@ The widget is a GNOME Shell extension, and GNOME runs at most one copy of an ext
 - **Commands.** The widget runs only fixed commands: the collector, `systemctl --user …`,
   `systemd-run --user --scope …` (`codex app-server daemon restart` / `agy remote-control start`), and
   a terminal for login. No value from the data ever reaches a command line, and it opens only
-  `https://claude.ai/…` and `https://antigravity.google.com/…` links.
+  `https://claude.ai/…`, `https://antigravity.google.com/…`, and `https://login.tailscale.com/…` links.
 
 ## Testing
 

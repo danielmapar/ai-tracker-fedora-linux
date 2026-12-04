@@ -64,8 +64,8 @@ KEY
 B=$BOX/home
 setsid env -i PATH="$BOX/home/fakebin:/usr/bin:/bin" HOME="$B" USER="$(id -un)" LOGNAME="$(id -un)" LANG=C.UTF-8 \
   XDG_RUNTIME_DIR="$RUN" XDG_CONFIG_HOME="$B/.config" XDG_DATA_HOME="$B/.local/share" \
-  XDG_CACHE_HOME="$B/.cache" XDG_STATE_HOME="$B/.local/state" GSETTINGS_BACKEND=keyfile AU_OUT="$OUT" AU_E2E_ONLY="${AU_E2E_ONLY:-}" \
-  timeout "${AU_TIMEOUT:-260}" dbus-run-session -- gnome-shell --headless --wayland --no-x11 --virtual-monitor 1600x1200 \
+  XDG_CACHE_HOME="$B/.cache" XDG_STATE_HOME="$B/.local/state" GSETTINGS_BACKEND=keyfile AU_OUT="$OUT" AU_E2E_ONLY="${AU_E2E_ONLY:-}" AU_SCALE="${AU_SCALE:-}" \
+  timeout "${AU_TIMEOUT:-260}" dbus-run-session -- gnome-shell --headless --wayland --no-x11 --virtual-monitor "${AU_MONITOR:-1600x1200}" \
   > "$OUT/shell.log" 2>&1 &
 PID=$!
 i=0; while [ ! -f "$OUT/DONE" ] && [ $i -lt "${AU_TIMEOUT:-260}" ] && kill -0 $PID 2>/dev/null; do i=$((i+1)); sleep 1; done

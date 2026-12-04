@@ -25,11 +25,13 @@
 //! Environment (for testing): AGENT_USAGE_TRACE=1 prints per-source timings to stderr;
 //! AGENT_USAGE_OFFLINE=1 (or --offline) skips live usage APIs; AGENT_USAGE_NO_CACHE=1 does a full
 //! transcript scan without the cache; AGENT_USAGE_CACHE_DIR overrides the cache directory;
+//! AGENT_USAGE_CGROUP_ROOT overrides `/sys/fs/cgroup` for Rex terminal counting;
 //! AGENT_USAGE_GEMINI_URL overrides the Gemini Cloud Code endpoint (https:// or http://127.0.0.1:).
 
 mod claude;
 mod codex;
 mod gemini;
+mod rex;
 mod system;
 mod tokens;
 
@@ -63,6 +65,7 @@ const PARTS: &[(&str, &[&str], bool)] = &[
     ("claude.drops", &["claude", "workers", "server", "drops_today"], true),
     ("codex.events", &["codex", "workers", "watchdog", "events_today"], true),
     ("gemini.drops", &["gemini", "workers", "daemon", "drops_today"], true),
+    ("rex.live", &["rex"], false),
     ("claude.usage", &["claude", "usage"], false),
     ("codex.usage", &["codex", "usage"], false),
     ("codex.tokens", &["codex", "tokens"], false),
@@ -156,7 +159,7 @@ fn main() {
     let get_gcreds = || gcreds_cell.get_or_init(|| load_gemini_creds(gset_ref, live_gemini));
 
     let (tx, rx) = mpsc::channel::<(&'static str, Value)>();
-    let out = thread::scope(|s| {
+    let mut out = thread::scope(|s| {
         // Slowest first: the live APIs, then the journal reads.
         {
             let tx = tx.clone();
@@ -205,7 +208,6 @@ fn main() {
                 let _ = tx.send(("gemini.drops", v));
             });
         }
-        drop(tx);
         let claude_toks = s.spawn(|| {
             let r = tokens::claude_tokens_today(&h, midnight);
             trace(&r.trace);
@@ -251,6 +253,7 @@ fn main() {
         let stamp = |u: &str, k: &str| prop(u, k).and_then(|v| v.trim_start_matches('@').parse::<i64>().ok());
         let active = |u: &str| prop(u, "ActiveState").as_deref() == Some("active");
         let gem_active = active(GEMINI_UNIT);
+        // Start Gemini's journal before waiting for /proc, and run Rex in parallel with all journal/token threads.
         // Only tail the Gemini daemon's journal when it is active: an unregistered unit with zero
         // journal entries makes `journalctl -n 60` scan the whole user journal backwards (~200 ms).
         let jgemini = gem_active.then(|| {
@@ -260,18 +263,31 @@ fn main() {
                 l
             })
         });
-        let mut server = claude_server(active(CLAUDE_UNIT), &jclaude.join().unwrap_or_default());
+        let ps = procs.join().unwrap_or_default();
+        let (rex_val, rex_live_task) = rex::collect_rex_passive(&units, &ps);
+        let rex_has_live = rex_live_task.is_some();
+        if let Some(task) = rex_live_task {
+            let tx_rex = tx.clone();
+            let rex_base = rex_val.clone();
+            s.spawn(move || {
+                let v = rex::enrich_rex_live(rex_base, task);
+                trace("rex live: done");
+                let _ = tx_rex.send(("rex.live", v));
+            });
+        }
+        drop(tx);
+        trace("rex passive: done");
+        let claude_lines = jclaude.join().unwrap_or_default();
+        let codex_lines = jcodex.join().unwrap_or_default();
+        let gem_lines = jgemini.and_then(|h| h.join().ok()).unwrap_or_default();
+        let mut server = claude_server(active(CLAUDE_UNIT), &claude_lines);
         server["since"] = if active(CLAUDE_UNIT) { json!(stamp(CLAUDE_UNIT, "ActiveEnterTimestamp")) } else { Value::Null };
-        let last = jcodex
-            .join()
-            .unwrap_or_default()
+        let last = codex_lines
             .into_iter()
             .rev()
             .find(|l| !(l.starts_with("Starting ") || l.starts_with("Finished ") || l.contains("Consumed ") || l.starts_with("Stopped ")));
         let gem_since = if gem_active { stamp(GEMINI_UNIT, "ActiveEnterTimestamp") } else { None };
-        let gem_lines = jgemini.and_then(|h| h.join().ok()).unwrap_or_default();
         let daemon = gemini_daemon(gem_active, gem_since, &gem_lines);
-        let ps = procs.join().unwrap_or_default();
         let ssh = ssh.join().unwrap_or(false);
         let claude_toks = claude_toks.join().unwrap_or(Value::Null);
         let gemini_toks = gemini_toks.join().unwrap_or(Value::Null);
@@ -313,10 +329,14 @@ fn main() {
                     "sessions": { "total": ps.agy_total, "connected": ps.agy_connected },
                 },
             },
+            "rex": rex_val,
         });
         trace("local checks: done");
 
         let mut pending: Vec<&'static str> = PARTS.iter().map(|p| p.0).collect();
+        if !rex_has_live {
+            pending.retain(|p| *p != "rex.live");
+        }
         let apply = |out: &mut Value, pending: &mut Vec<&'static str>, (k, v): (&'static str, Value)| {
             if k == "gemini.usage" {
                 if let Some(p) = v
@@ -337,6 +357,9 @@ fn main() {
         let frame = |out: &Value, pending: &[&str]| {
             let mut f = out.clone();
             for k in pending {
+                if *k == "rex.live" {
+                    continue; // keep fresh passive Rex status in Frame 1 rather than overwriting with stale disk data
+                }
                 let path = part_path(k);
                 let placeholder = prev.and_then(|p| get_path(p, path)).cloned().unwrap_or(Value::Null);
                 set_path(&mut f, path, placeholder);
@@ -352,6 +375,11 @@ fn main() {
                     Ok(m) => apply(&mut out, &mut pending, m),
                     Err(_) => break,
                 }
+            }
+            // Drain any non-blocking parts (such as fast local `rex.live`) that already finished
+            // before emitting Frame 1, without ever waiting on them.
+            while let Ok(m) = rx.try_recv() {
+                apply(&mut out, &mut pending, m);
             }
             if !pending.is_empty() {
                 frame(&out, &pending);
@@ -371,21 +399,26 @@ fn main() {
             }
         }
         for k in std::mem::take(&mut pending) {
-            set_path(&mut out, part_path(k), part_default(k));
+            if k != "rex.live" {
+                set_path(&mut out, part_path(k), part_default(k));
+            }
         }
         out["generated_at"] = json!(now());
         out
     });
 
     if stream {
-        let mut last = out.clone();
-        last["pending"] = json!([]);
-        write_line(&last, pretty);
+        out["pending"] = json!([]);
+        write_line(&out, pretty);
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("pending");
+        }
     } else {
         write_line(&out, pretty);
     }
     if !offline {
         if let Some(d) = &cache {
+            rex::redact_rex_for_cache(&mut out);
             write_private(d, LAST_FILE, out.to_string().as_bytes());
         }
     }

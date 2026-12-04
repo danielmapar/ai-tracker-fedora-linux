@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,6 +20,8 @@ pub const CLAUDE_UNIT: &str = "claude-remote-control.service";
 pub const CODEX_UNIT: &str = "codex-remote-control.service";
 pub const CODEX_TIMER: &str = "codex-remote-control.timer";
 pub const GEMINI_UNIT: &str = "antigravity-cli-daemon.service";
+pub const REX_UNIT: &str = "rex.service";
+pub const REX_SOCKET: &str = "rex.socket";
 
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
@@ -74,8 +76,8 @@ pub fn tool(name: &str) -> String {
 
 /// Run a command with a timeout. Returns (exit code, stdout) or None if it could not run in time.
 /// Returns as soon as the command exits (no polling interval on the critical path).
-pub fn run(cmd: &[&str]) -> Option<(i32, String)> {
-    let deadline = Instant::now() + TIMEOUT;
+pub fn run_timeout(cmd: &[&str], timeout: Duration) -> Option<(i32, String)> {
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(cmd[0])
         .args(&cmd[1..])
         .stdin(Stdio::null())
@@ -94,7 +96,8 @@ pub fn run(cmd: &[&str]) -> Option<(i32, String)> {
         let _ = c.kill();
         let _ = c.wait();
     };
-    let Ok(out) = rx.recv_timeout(TIMEOUT) else {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let Ok(out) = rx.recv_timeout(rem) else {
         kill(&mut child);
         return None;
     };
@@ -115,8 +118,16 @@ pub fn run(cmd: &[&str]) -> Option<(i32, String)> {
     }
 }
 
+pub fn run(cmd: &[&str]) -> Option<(i32, String)> {
+    run_timeout(cmd, TIMEOUT)
+}
+
+pub fn run_out_timeout(cmd: &[&str], timeout: Duration) -> String {
+    run_timeout(cmd, timeout).map(|(_, o)| o.trim().to_string()).unwrap_or_default()
+}
+
 pub fn run_out(cmd: &[&str]) -> String {
-    run(cmd).map(|(_, o)| o.trim().to_string()).unwrap_or_default()
+    run_out_timeout(cmd, TIMEOUT)
 }
 
 /// Remove ANSI CSI and OSC escape sequences; borrows `s` without allocating when no ESC is present.
@@ -334,28 +345,58 @@ pub fn with_last_good(name: &str, mut v: Value, ok: bool, account: Option<&str>)
 
 // ---------- systemd & journal helpers ----------
 
-pub fn journal_lines(unit: &str, n: &str) -> Vec<String> {
-    let out = run_out(&["journalctl", "--user", "-u", unit, "-n", n, "-o", "cat", "-a", "--no-pager"]);
+pub fn journal_lines_timeout(unit: &str, n: &str, timeout: Duration) -> Vec<String> {
+    let out = run_out_timeout(&["journalctl", "--user", "-u", unit, "-n", n, "-o", "cat", "-a", "--no-pager"], timeout);
     out.lines().map(|l| strip_ansi(l).trim().to_string()).filter(|l| !l.is_empty()).collect()
 }
 
+pub fn journal_lines(unit: &str, n: &str) -> Vec<String> {
+    journal_lines_timeout(unit, n, TIMEOUT)
+}
+
 /// One `systemctl --user show` for all user units: unit -> {property -> value}.
+/// Keys each block by `Id=` when present (falling back to argument order if a test fixture omits `Id=`).
 pub fn user_units() -> HashMap<&'static str, HashMap<String, String>> {
-    let units = [CLAUDE_UNIT, CODEX_UNIT, CODEX_TIMER, GEMINI_UNIT];
-    let out = run_out(&[
-        "systemctl", "--user", "show", units[0], units[1], units[2], units[3],
-        "-p", "ActiveState", "-p", "ActiveEnterTimestamp", "-p", "ExecMainExitTimestamp", "-p", "Result",
+    let units = [CLAUDE_UNIT, CODEX_UNIT, CODEX_TIMER, GEMINI_UNIT, REX_UNIT, REX_SOCKET];
+    let out = run(&[
+        "systemctl", "--user", "show",
+        units[0], units[1], units[2], units[3], units[4], units[5],
+        "-p", "Id", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+        "-p", "UnitFileState", "-p", "ActiveEnterTimestamp", "-p", "ExecMainExitTimestamp",
+        "-p", "Result", "-p", "MainPID", "-p", "NRestarts", "-p", "ControlGroup", "-p", "ExecStart",
+        "-p", "Listen",
         "--timestamp=unix",
-    ]);
+    ])
+    .filter(|(code, _)| *code == 0)
+    .map(|(_, o)| o.trim().to_string())
+    .unwrap_or_default();
     let mut res = HashMap::new();
-    // One block per unit, in the order asked, separated by blank lines.
-    for (unit, block) in units.iter().zip(out.split("\n\n")) {
-        let props = block
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, v)| (k.to_string(), v.trim().to_string()))
-            .collect();
-        res.insert(*unit, props);
+    for (idx, block) in out.split("\n\n").enumerate() {
+        if block.trim().is_empty() {
+            continue;
+        }
+        let mut props: HashMap<String, String> = HashMap::new();
+        for (k, v) in block.lines().filter_map(|l| l.split_once('=')) {
+            let val = v.trim();
+            props
+                .entry(k.to_string())
+                .and_modify(|existing| {
+                    if !existing.is_empty() && !val.is_empty() {
+                        existing.push('\n');
+                        existing.push_str(val);
+                    } else if existing.is_empty() {
+                        existing.push_str(val);
+                    }
+                })
+                .or_insert_with(|| val.to_string());
+        }
+        let unit_key = props
+            .get("Id")
+            .and_then(|id| units.iter().copied().find(|u| *u == id.as_str()))
+            .or_else(|| units.get(idx).copied());
+        if let Some(unit) = unit_key {
+            res.insert(unit, props);
+        }
     }
     res
 }
@@ -473,6 +514,16 @@ fn process_start(pid: u32) -> Option<i64> {
     (hz > 0).then(|| btime + ticks / hz as i64)
 }
 
+pub struct RexProc {
+    pub pid: u32,
+    pub deleted: bool,
+    pub since: Option<i64>,
+    pub in_service_cgroup: bool,
+    pub cmdline_tailscale: bool,
+    pub cmdline_hostname: Option<String>,
+    pub extra_unix_sock: Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub struct ProcScan {
     pub codex_managed: bool,
@@ -480,13 +531,25 @@ pub struct ProcScan {
     pub codex_stray: i32,
     pub agy_total: i32,
     pub agy_connected: i32,
+    pub rex_servers: Vec<RexProc>,
+    pub rex_claude_terms: HashSet<String>,
+    pub rex_codex_terms: HashSet<String>,
+    pub rex_gemini_terms: HashSet<String>,
 }
 
-/// Single-pass `/proc` scan for both Codex app-servers and interactive `agy` terminal sessions.
-/// Filters by `exe` before reading `cmdline` to avoid reading every unrelated desktop process.
+fn proc_rex_terminal(pid: u32) -> Option<String> {
+    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    crate::rex::rex_terminal_from_cgroup(&cg)
+}
+
+/// Single-pass `/proc` scan for Codex app-servers, interactive `agy`/`claude`/`codex` sessions,
+/// and `rex server run` processes. Filters by `exe` before reading `cmdline`/`cgroup`.
 pub fn scan_processes() -> ProcScan {
     use std::os::unix::fs::MetadataExt;
-    let managed_dir = home().join(".codex/packages/app-server-daemon");
+    let h = home();
+    let managed_dir = h.join(".codex/packages/app-server-daemon");
+    let claude_versions_dir = h.join(".local/share/claude/versions");
+    let rt = runtime_dir();
     let mut out = ProcScan::default();
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -499,12 +562,15 @@ pub fn scan_processes() -> ProcScan {
         }
         let Ok(exe_link) = fs::read_link(format!("/proc/{pid}/exe")) else { continue };
         let exe = exe_link.to_string_lossy();
+        let exe_deleted = exe.ends_with(" (deleted)");
         let exe_path = Path::new(exe.strip_suffix(" (deleted)").unwrap_or(&exe));
         let exe_name = exe_path.file_name().and_then(|s| s.to_str());
         let is_agy = exe_name == Some("agy");
         let is_managed = exe_path.starts_with(&managed_dir);
         let is_codex = exe_name == Some("codex");
-        if !is_agy && !is_managed && !is_codex {
+        let is_rex = exe_name == Some("rex");
+        let is_claude_cli = exe_name == Some("claude") || exe_path.starts_with(&claude_versions_dir);
+        if !is_agy && !is_managed && !is_codex && !is_rex && !is_claude_cli {
             continue;
         }
         let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
@@ -512,11 +578,44 @@ pub fn scan_processes() -> ProcScan {
         if args.is_empty() {
             continue;
         }
+        if is_rex {
+            let is_server_run = args[1..].windows(2).any(|w| w[0] == b"server" && w[1] == b"run");
+            if is_server_run {
+                let sargs: Vec<String> = args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                let (ts_on, ts_host, extra_sock) = crate::rex::parse_rex_args(&sargs, &rt);
+                let in_service_cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .is_ok_and(|cg| crate::rex::is_rex_service_cgroup(&cg));
+                out.rex_servers.push(RexProc {
+                    pid,
+                    deleted: exe_deleted,
+                    since: process_start(pid),
+                    in_service_cgroup,
+                    cmdline_tailscale: ts_on,
+                    cmdline_hostname: ts_host,
+                    extra_unix_sock: extra_sock,
+                });
+            }
+            continue;
+        }
+        if is_claude_cli {
+            let non_interactive = args[1..].iter().any(|a| {
+                matches!(*a, b"-p" | b"--print" | b"--version" | b"-v" | b"auth" | b"mcp" | b"remote-control")
+            });
+            if !non_interactive {
+                if let Some(term) = proc_rex_terminal(pid) {
+                    out.rex_claude_terms.insert(term);
+                }
+            }
+            continue;
+        }
         if is_agy {
             if let Some(conn) = crate::gemini::agy_interactive_session(&args[1..]) {
                 out.agy_total += 1;
                 if conn {
                     out.agy_connected += 1;
+                }
+                if let Some(term) = proc_rex_terminal(pid) {
+                    out.rex_gemini_terms.insert(term);
                 }
             }
             continue;
@@ -529,6 +628,14 @@ pub fn scan_processes() -> ProcScan {
                 }
             } else if is_codex && args.contains(&&b"--listen"[..]) && args.iter().any(|a| a.starts_with(b"unix://")) {
                 out.codex_stray += 1;
+            }
+        } else if is_codex
+            && !args[1..]
+                .iter()
+                .any(|a| matches!(*a, b"app-server" | b"daemon" | b"proxy" | b"exec" | b"mcp" | b"--version" | b"-V"))
+        {
+            if let Some(term) = proc_rex_terminal(pid) {
+                out.rex_codex_terms.insert(term);
             }
         }
     }

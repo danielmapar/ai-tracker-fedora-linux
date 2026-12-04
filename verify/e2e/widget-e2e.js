@@ -201,6 +201,12 @@ export default class E2EExtension extends Extension {
     async _reset(c) {
         c.close();
         await waitFor(() => c.ind._proc === null && !c.ind._actionBusy && !c.ind._recheckId, 'widget to settle', 12000);
+        c.ind._rexSettling = null;
+        c.ind._rexErr = null;
+        c.ind._actionMsg = null;
+        c.ind._actionErr = null;
+        if (c.ind._rexExpanded)
+            c.ind._rexExpanded = false;
         c.tab('claude');
         clearActions();
         if (exists(`${SC}/action-fail`))
@@ -210,6 +216,28 @@ export default class E2EExtension extends Extension {
 
     async _main() {
         await sleep(2500);
+        const wantScale = parseFloat(GLib.getenv('AU_SCALE') || '0');
+        if (wantScale > 1) {
+            const dcCall = (method, params) => new Promise((resolve, reject) =>
+                Gio.DBus.session.call(
+                    'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+                    'org.gnome.Mutter.DisplayConfig', method,
+                    params, null, Gio.DBusCallFlags.NONE, -1, null,
+                    (conn, r) => {
+                        try { resolve(conn.call_finish(r)); } catch (e) { reject(e); }
+                    }));
+            const res = await dcCall('GetCurrentState', null);
+            const [serial, monitors] = res.recursiveUnpack();
+            const mon = monitors[0];
+            const connector = mon[0][0];
+            const mode = mon[1].find(m => m[6]['is-current']) ?? mon[1][0];
+            await dcCall('ApplyMonitorsConfig',
+                new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', [
+                    serial, 1, [[0, 0, wantScale, 0, true, [[connector, mode[0], {}]]]],
+                    {'layout-mode': new GLib.Variant('u', 2)},
+                ]));
+            await sleep(800);
+        }
         Main.overview.hide();
         await sleep(800);
         this.ind = await this._load();
@@ -905,6 +933,579 @@ function defineTests(ext) {
         await c.show('partial');
         c.expectText(/Worker status unavailable/);
         c.expectText(/Remote access status unknown/);
+    });
+
+    // ---------------- shared Rex server dock ----------------
+    test('Rex', 'absent or not installed: Rex dock is completely hidden with zero footprint', async c => {
+        await c.show('healthy');
+        ok(!c.ind._rexHost.visible, 'Rex dock hidden when rex field absent');
+        c.expectNoText(/^Rex$/m, 'no Rex label');
+        await c.show(custom('rex-not-installed', 'healthy', d => { d.rex = {installed: false}; }));
+        ok(!c.ind._rexHost.visible, 'Rex dock hidden when installed=false');
+    });
+
+    test('Rex', 'running: compact dock expands to show uptime, panes, AI badges, Tailscale copy and controls', async c => {
+        await c.show('rex-running');
+        ok(c.ind._rexHost.visible, 'Rex dock visible');
+        ok(!c.ind._rexExpanded, 'collapsed by default');
+        c.expectText(/^Rex$/m);
+        c.expectText(/1 session · Tailscale/);
+        ok(!c.ind._badge.visible, 'healthy Rex adds no panel dot');
+
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(250);
+        ok(c.ind._rexExpanded, 'expanded on click');
+        c.expectText(/Up 4h \d+m · 4 panes/);
+        c.expectText(/rex-fedora\.tail624f02\.ts\.net/);
+        ok(c.button(/^Restart$/), 'Restart button');
+        ok(c.button(/^Stop$/), 'Stop button');
+
+        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, 'before');
+        await c.click(/Copy Rex Tailscale address/, 'copy Rex Tailscale address');
+        eq(await clipboardText(), 'https://rex-fedora.tail624f02.ts.net', 'copied Tailscale HTTPS URL');
+    });
+
+    test('Rex', 'shared across tabs: switching tabs keeps the same Rex dock actor, updates active-tab pill, and preserves provider tabs', async c => {
+        await c.show('rex-running');
+        // Collapsed header shows contextual active-tab provider count pill without expanding
+        ok(c.ind._rexTabPill?.visible, 'active-tab pill visible on Claude');
+        eq(c.ind._rexTabPillCount?.text, '2', 'Claude count in collapsed Rex pill');
+        const toggleRef = c.ind._rexToggle;
+        const times = [];
+        for (const [k, wantCount] of [['codex', '1'], ['gemini', '1'], ['claude', '2']]) {
+            const t0 = GLib.get_monotonic_time();
+            c.tab(k);
+            times.push((GLib.get_monotonic_time() - t0) / 1000);
+            await sleep(250);
+            ok(c.ind._rexToggle === toggleRef, `Rex toggle rebuilt on ${k} tab switch`);
+            ok(c.ind._rexTabPill?.visible && c.ind._rexTabPillCount?.text === wantCount, `${k} pill count ${wantCount}`);
+        }
+        log('rex tab ms', times.map(x => x.toFixed(1)).join(' '));
+        ok(Math.max(...times) < 40, `tab switch with Rex took ${Math.max(...times).toFixed(1)} ms (${times.map(x => x.toFixed(1)).join(', ')})`);
+
+        // Expanding hides the header pill (all provider pills appear in the drawer) and stays open across tabs
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        ok(!c.ind._rexTabPill?.visible, 'header pill hidden while drawer expanded');
+        const expandedToggleRef = c.ind._rexToggle;
+        c.tab('codex'); await sleep(250);
+        ok(c.ind._rexExpanded && c.ind._rexToggle === expandedToggleRef, 'Rex stayed open on Codex without rebuild');
+        // Provider Remote Access sections remain completely intact
+        c.expectText(/Phone link connected · my-laptop/);
+        c.tab('gemini'); await sleep(250);
+        c.expectText(/Connected · devbox-swift-falcon/);
+        c.tab('claude'); await sleep(250);
+        c.expectText(/Connected · 2\/32 sessions/);
+    });
+
+    test('Rex', 'Restart and Stop ask twice when sessions are active, keep settling state, and never widen the menu', async c => {
+        await c.show('rex-running');
+        const w0 = c.menu().width;
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+
+        await c.click(/^Restart$/, 'arm Restart');
+        c.expectText(/Confirm restart/, 'armed Restart label');
+        c.expectText(/Ends 2 Claude \+ 1 Codex \+ 1 Gemini\. Saved layouts stay; running programs stop\./, 'armed impact warning');
+        ok(c.menu().width <= w0 + 1, `menu widened on arm from ${w0} to ${c.menu().width}`);
+        // Armed Rex controls, warning, and footer must ALL stay inside the monitor work area (incl. 768p & 2× HiDPI)
+        const wa = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
+        const insideWa = (actor, label) => {
+            const [, ay] = actor.get_transformed_position();
+            const [, ah] = actor.get_transformed_size();
+            ok(ay >= wa.y - 2 && ay + ah <= wa.y + wa.height + 4,
+                `${label} overflows work area (${Math.round(ay)}..${Math.round(ay + ah)} vs ${wa.y}..${wa.y + wa.height})`);
+        };
+        insideWa(c.menu(), 'armed menu');
+        insideWa(c.ind._rexHost, 'armed Rex dock');
+        insideWa(c.button(/Confirm restart/), 'Confirm restart button');
+        insideWa(c.button(/^Stop$/), 'Stop button');
+        insideWa(c.ind._refreshButton, 'footer Refresh button');
+        // Verify real HiDPI scale factor (when AU_SCALE is set) AND exact scale conversion math
+        const themeCtx = St.ThemeContext.get_for_stage(global.stage);
+        const origScale = themeCtx.scale_factor;
+        const expectedScale = parseInt(GLib.getenv('AU_SCALE') || '0', 10);
+        if (expectedScale > 0)
+            eq(origScale, expectedScale, `real GNOME Shell scale_factor matches AU_SCALE=${expectedScale}`);
+        const cap1x = parseInt((c.ind._viewport.style.match(/max-height:\s*(\d+)px/) ?? [])[1] ?? '0', 10);
+        ok(cap1x >= 200, `viewport CSS cap computed at ${origScale}x: ${c.ind._viewport.style}`);
+        if (origScale === 1) {
+            const prefH = a => (a?.visible ? Math.ceil(a.get_preferred_height(-1)[1] ?? 0) : 0);
+            const chromeH = prefH(c.ind._tabs) + prefH(c.ind._progress) + prefH(c.ind._rexHost) + prefH(c.ind._footer);
+            const expected2x = Math.floor(Math.max(400, Math.floor(wa.height - chromeH - 108)) / 2);
+            const origGet = St.ThemeContext.get_for_stage;
+            St.ThemeContext.get_for_stage = () => ({scale_factor: 2});
+            try {
+                c.ind._fitViewport();
+                const cap2x = parseInt((c.ind._viewport.style.match(/max-height:\s*(\d+)px/) ?? [])[1] ?? '0', 10);
+                eq(cap2x, expected2x, `2x CSS cap divides physical cap exactly (${cap2x} vs ${expected2x})`);
+            } finally {
+                St.ThemeContext.get_for_stage = origGet;
+                c.ind._fitViewport();
+            }
+        }
+        ok(!/rex\.service/.test(actions()), 'first click ran nothing');
+
+        // Clicking Stop disarms Restart and arms Stop instead
+        await c.click(/^Stop$/, 'arm Stop');
+        c.expectText(/Confirm stop/, 'armed Stop label');
+        c.expectNoText(/Confirm restart/, 'Restart disarmed');
+
+        // Collapsing the drawer disarms
+        c.ind._rexToggle.emit('clicked', 1); await sleep(150);
+        c.ind._rexToggle.emit('clicked', 1); await sleep(200);
+        c.expectNoText(/Confirm stop/, 'collapsed drawer disarmed Stop');
+
+        // Confirming Restart runs systemctl --user restart rex.service, stays settling until recheck arrives
+        const beforeRuns = runs();
+        await c.click(/^Restart$/, 'arm Restart again');
+        await c.click(/Confirm restart/, 'confirm Restart');
+        await waitFor(() => /systemctl --user restart rex\.service/.test(actions()), 'rex restart command');
+        await waitFor(() => c.ind._actionBusy === null, 'restart command exits');
+        ok(c.ind._rexSettling?.id === 'rex-restart', 'settling guard stays active during 500 ms recheck window');
+        c.expectText(/Restarting…/, 'dock stays on Restarting… while settling');
+        await waitFor(() => runs() > beforeRuns && c.ind._proc === null && c.ind._rexSettling === null, 'recheck clears settling', 4000);
+
+        // Confirming Stop runs systemctl --user stop rex.socket rex.service
+        clearActions();
+        await c.click(/^Stop$/, 'arm Stop again');
+        await c.click(/Confirm stop/, 'confirm Stop');
+        await waitFor(() => /systemctl --user stop rex\.socket rex\.service/.test(actions()), 'rex stop command');
+    });
+
+    test('Rex', 'verified zero sessions & panes allows one-click Stop; positive panes or stale data force confirmation', async c => {
+        // 1) Zero sessions + positive panes (no AI tools) MUST require confirmation
+        await c.show(custom('rex-zero-panes', 'rex-zero', d => { d.rex.terminals = 2; }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Stop$/, 'arm Stop with 2 panes');
+        c.expectText(/Confirm stop/, 'armed Stop for 2 panes');
+        c.expectText(/Ends 2 panes\. Saved layouts stay; running programs stop\./, 'pane warning');
+        ok(!/rex\.service/.test(actions()), 'did not run on 1 click with positive panes');
+
+        // 2) Stale/failed refresh over zero-session snapshot MUST require confirmation (never 1-click on old data)
+        await c.show('rex-zero');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        scenario('garbage', 0.1);
+        c.ind._refreshButton.emit('clicked', 1);
+        await c.idle();
+        await sleep(200);
+        await c.click(/^Stop$/, 'arm Stop on stale zero-session data');
+        c.expectText(/Confirm stop/, 'stale zero-session Stop must arm');
+        c.expectText(/Status may be outdated/, 'stale warning shown');
+        ok(!/rex\.service/.test(actions()), 'stale Stop did not run on 1 click');
+
+        // 2b) Aged open-menu zero-session snapshot (> 30 s) MUST require confirmation
+        await c.show('rex-zero');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        c.ind._rexFetchedMono -= 40_000_000;
+        await c.click(/^Stop$/, 'arm Stop on aged zero-session data');
+        c.expectText(/Confirm stop/, 'aged zero-session Stop must arm');
+        c.expectText(/Status may be outdated/, 'aged warning shown');
+        ok(!/rex\.service/.test(actions()), 'aged Stop did not run on 1 click');
+
+        // 2c) Starting / restarting states with unknown occupancy MUST require confirmation
+        await c.show(custom('rex-starting', 'rex-zero', d => {
+            d.rex.state = 'starting';
+            d.rex.sessions = null;
+            d.rex.terminals = null;
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Stop$/, 'arm Stop on starting server');
+        c.expectText(/Confirm stop/, 'starting Stop must arm');
+        c.expectText(/Active sessions may be running/, 'starting warning shown');
+        ok(!/rex\.service/.test(actions()), 'starting Stop did not run on 1 click');
+
+        // 2d) Partial AI tools in larger pane count names BOTH total panes and AI tools
+        await c.show(custom('rex-partial-tools', 'rex-running', d => {
+            d.rex.terminals = 4;
+            d.rex.by_tool = {claude: 1, codex: 0, gemini: 0};
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Stop$/, 'arm Stop with 4 panes and 1 Claude');
+        c.expectText(/Ends 4 panes \(1 Claude\)\. Saved layouts stay; running programs stop\./, 'full pane + tool scope');
+
+        // 3) Fresh verified 0 sessions + 0 panes + 0 tools allows 1-click Stop
+        clearActions();
+        await c.show('rex-zero');
+        c.expectText(/No sessions · local/);
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Stop$/, 'one-click Stop');
+        await waitFor(() => /systemctl --user stop rex\.socket rex\.service/.test(actions()), 'one-click rex stop');
+    });
+
+    test('Rex', 'standby, stopped, service-only and masked-socket modes run exact systemctl targets', async c => {
+        const settleAction = () => waitFor(() => !c.ind._actionBusy && !c.ind._rexSettling && !c.ind._recheckId && c.ind._proc === null, 'action settle', 8000);
+
+        await c.show('rex-standby');
+        c.expectText(/Standby · starts on use/);
+        ok(!c.ind._badge.visible, 'standby does not light panel dot');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Start now$/, 'Start now from standby');
+        await waitFor(() => /systemctl --user start rex\.service/.test(actions()), 'start rex.service');
+        await settleAction();
+
+        clearActions();
+        await c.show('rex-stopped');
+        c.expectText(/^Stopped$/m);
+        ok(!c.ind._badge.visible, 'stopped does not light panel dot');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Start$/, 'Start from socket-enabled stopped');
+        await waitFor(() => /systemctl --user start rex\.socket rex\.service/.test(actions()), 'start rex.socket rex.service');
+        await settleAction();
+
+        // Service-only (enabled: service, disabled socket): Start must NOT start rex.socket
+        clearActions();
+        await c.show(custom('rex-svc-only', 'rex-stopped', d => {
+            d.rex.enabled = 'service';
+            d.rex.socket_usable = true;
+            d.rex.socket_active = false;
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Start$/, 'Start from service-only');
+        await waitFor(() => /systemctl --user start rex\.service/.test(actions()), 'service-only start');
+        ok(!actions().includes('rex.socket'), `service-only touched rex.socket: ${actions()}`);
+        await settleAction();
+
+        // Masked socket on failed service: reset-failed and start touch ONLY rex.service
+        clearActions();
+        await c.show(custom('rex-masked-failed', 'rex-failed', d => {
+            d.rex.enabled = 'service';
+            d.rex.socket_usable = false;
+            d.rex.socket_active = false;
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Start$/, 'Start from masked-socket failed');
+        await waitFor(() => /systemctl --user start rex\.service/.test(actions()), 'masked start');
+        ok(actions().includes('systemctl --user reset-failed rex.service'), 'reset-failed rex.service');
+        ok(!actions().includes('rex.socket'), `masked socket touched rex.socket: ${actions()}`);
+        await settleAction();
+
+        // Masked-but-still-active socket on Stop: Stop MUST stop rex.socket too so listener closes
+        clearActions();
+        await c.show(custom('rex-masked-active-stop', 'rex-zero', d => {
+            d.rex.socket_usable = false;
+            d.rex.socket_active = true;
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        await c.click(/^Stop$/, 'Stop with masked-but-active socket');
+        await waitFor(() => /systemctl --user stop rex\.socket rex\.service/.test(actions()), 'stop active masked socket');
+        await settleAction();
+
+        // Runtime-enabled stopped service must NOT claim "Returns at next login"
+        await c.show(custom('rex-runtime-only', 'rex-stopped', d => {
+            d.rex.persists = false;
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        c.expectText(/Stopped · phone access offline/);
+        c.expectNoText(/Returns at next login/, 'runtime-enabled must not promise persistence');
+    });
+
+    test('Rex', 'passive hint & unavailable states, overlapping close/reopen settling, and failed recheck recovery', async c => {
+        // 1) Passive running mode: honest header, no duplicate pane count in drawer, copyable flag
+        await c.show('rex-running-passive');
+        c.expectText(/^4 panes$/m, 'passive header shows panes without claiming verified Tailscale');
+        c.expectNoText(/4 panes · Tailscale/, 'passive header must not claim verified Tailscale');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        c.expectNoText(/Up 4h \d+m · 4 panes/, 'drawer does not duplicate pane count already in header');
+        c.expectText(/Up 4h \d+m/, 'drawer shows live uptime');
+        c.expectText(/Tailscale on · add Rex’s status socket for live address & sign-in:/);
+        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, 'before');
+        await c.click(/Copy Rex status-socket flag/, 'copy status-socket flag');
+        eq(await clipboardText(), '--extra-listen unix://%t/rex/status.sock', 'copied status-socket flag');
+
+        // 1b) RPC checking, unknown, and unavailable never show the missing-socket hint
+        await c.show(custom('rex-ts-checking', 'rex-running-passive', d => {
+            d.rex.tailscale.state = 'checking';
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        ok(!c.button(/Copy Rex status-socket flag/), 'no missing-socket hint while checking');
+
+        await c.show(custom('rex-ts-unknown', 'rex-running-passive', d => {
+            d.rex.tailscale.state = 'unknown';
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        c.expectText(/Tailscale status unavailable/);
+        ok(!c.button(/Copy Rex status-socket flag/), 'no missing-socket hint on successful unknown state');
+
+        await c.show(custom('rex-ts-unavail', 'rex-running-passive', d => {
+            d.rex.tailscale.state = 'unavailable';
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        c.expectText(/Tailscale status unavailable/);
+        ok(!c.button(/Copy Rex status-socket flag/), 'no missing-socket hint when RPC failed');
+
+        // 2) Overlapping slow Standby run: closing & reopening menu after Start must preserve _rexSettling
+        const stBase = JSON.parse(readText(`${SC}/rex-standby.json`));
+        const f1 = JSON.parse(JSON.stringify(stBase));
+        f1.pending = ['codex.usage'];
+        const f2 = JSON.parse(JSON.stringify(stBase));
+        f2.pending = [];
+        write(`${SC}/rex-slow-standby.stream`, `0.05 ${JSON.stringify(f1)}\n1.5 ${JSON.stringify(f2)}\n`);
+        c.close();
+        await c.idle();
+        scenario('rex-slow-standby', 0.05);
+        c.open();
+        await waitFor(() => c.ind._rexModel && c.ind._pending.has('codex.usage'), 'first frame of slow standby run');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        const beforeRuns = runs();
+        await c.click(/^Start now$/, 'Start now during slow standby run');
+        await waitFor(() => c.ind._actionBusy === null && c.ind._rexSettling !== null, 'Start completes while slow run still active');
+        // Close and reopen menu BEFORE f2 of the old Standby run lands: _rexSettling must survive!
+        c.close();
+        await sleep(100);
+        scenario('rex-running', 0.35);
+        c.open();
+        await waitFor(() => !c.ind._pending.has('codex.usage'), 'late Standby frame from pre-action run');
+        ok(c.ind._rexSettling !== null, 'close/reopen + late Standby frame must not clear _rexSettling');
+        c.expectText(/Starting…/, 'dock stays on Starting… instead of flashing Standby');
+        // Post-action refresh runs and lands Running cleanly
+        await waitFor(() => runs() > beforeRuns && c.ind._proc === null && c.ind._rexSettling === null, 'post-action recheck clears settling', 8000);
+        c.expectText(/1 session · Tailscale/, 'post-action recheck lands Running');
+
+        // 2b) Reopen BEFORE 500 ms timer fires -> exactly ONE post-action collector run (timer cancelled)
+        await c.show('rex-stopped');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        const rBeforeQuick = runs();
+        await c.click(/^Start$/, 'Start before quick close/reopen');
+        await waitFor(() => c.ind._actionBusy === null && c.ind._rexSettling !== null, 'Start finishes');
+        c.close();
+        await sleep(50);
+        scenario('rex-running', 0.08);
+        c.open();
+        await c.idle();
+        await sleep(750); // past the 500 ms recheck timer
+        eq(runs() - rBeforeQuick, 1, 'quick reopen triggers exactly one post-action run, not two');
+        eq(c.ind._rexSettling, null, 'settling cleared by quick reopen run');
+
+        // 2c) Stay closed PAST 500 ms timer -> _rexSettling stays armed until the next open fetches fresh status
+        await c.show('rex-stopped');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        await c.click(/^Start$/, 'Start before long close');
+        await waitFor(() => c.ind._actionBusy === null && c.ind._rexSettling !== null, 'Start finishes');
+        c.close();
+        await sleep(750); // 500 ms recheck timer fires while menu is closed
+        ok(c.ind._rexSettling !== null, 'settling preserved while closed until fresh status arrives');
+        scenario('rex-running', 0.2);
+        c.open();
+        await c.idle();
+        eq(c.ind._rexSettling, null, 'settling cleared once reopen fetch lands');
+
+        // 3) Failed Restart & failed Stop ALWAYS require one post-command observation (and preserve the error)
+        clearActions();
+        await c.show('rex-running');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        write(`${SC}/action-fail`, '1');
+        scenario('rex-failed', 0.1);
+        const beforeRestartFail = runs();
+        await c.click(/^Restart$/, 'arm failing Restart');
+        await c.click(/Confirm restart/, 'confirm failing Restart');
+        await waitFor(() => c.ind._actionBusy === null && c.ind._rexErr, 'Restart fails');
+        ok(c.ind._rexSettling?.failed === true, 'failed Restart sets settling guard for reconciliation');
+        c.expectText(/Checking…/, 'failed Restart shows Checking… instead of stale green status');
+        c.expectNoText(/Working…/, 'buttons do not show contradictory Working… after command exit');
+        ok(!c.button(/^Restart$/), 'stale Restart button removed while checking failed state');
+        ok(!c.button(/^Stop$/), 'stale Stop button removed while checking failed state');
+        await waitFor(() => runs() > beforeRestartFail && c.ind._proc === null && c.ind._rexSettling === null, 'failed Restart reconciles via recheck', 4000);
+        c.expectText(/Service failed/, 'post-failure recheck updates dock to real failed state');
+        c.expectText(/simulated failure/, 'Restart error preserved after reconciliation');
+
+        // 3b) Failed Restart + FAILED recheck must NEVER fall back to stale green Running + Restart/Stop!
+        await c.show('rex-running');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        GLib.rename(`${HOME}/.local/bin/agent-usage`, `${HOME}/.local/bin/agent-usage.off`);
+        try {
+            await c.click(/^Restart$/, 'arm failing Restart before failed recheck');
+            await c.click(/Confirm restart/, 'confirm failing Restart before failed recheck');
+            await waitFor(() => c.ind._rexSettling?.unverified === true && c.ind._lastError !== null, 'failed recheck marks Rex unverified', 4000);
+            c.expectText(/Status unverified/, 'dock explicitly marks Rex Status unverified');
+            c.expectText(/Could not verify current status/, 'drawer explains unverified state');
+            c.expectText(/simulated failure/, 'drawer keeps command error while unverified');
+            ok(/Restart failed · Rex unverified/.test(c.ind._status.text), `footer reports both failures: ${c.ind._status.text}`);
+            ok(!c.button(/^Restart$/), 'stale Restart button removed while unverified');
+            ok(!c.button(/^Stop$/), 'stale Stop button removed while unverified');
+            ok(c.ind._badge.visible, 'panel badge warns while Rex status is unverified');
+        } finally {
+            GLib.rename(`${HOME}/.local/bin/agent-usage.off`, `${HOME}/.local/bin/agent-usage`);
+        }
+        // Refresh recovers cleanly from Status unverified
+        scenario('rex-failed', 0.1);
+        c.ind._refreshButton.emit('clicked', 1);
+        await waitFor(() => c.ind._proc === null && c.ind._rexSettling === null, 'Refresh clears unverified state', 4000);
+        c.expectText(/Service failed/, 'Refresh restores verified Rex state');
+
+        // 3c) Failed Stop + close past 500 ms timer + reopen during old run reconciles AND preserves error!
+        c.close();
+        await c.idle();
+        scenario('rex-slow-standby', 0.05);
+        c.open();
+        await waitFor(() => c.ind._rexModel && c.ind._pending.has('codex.usage'), 'slow run starts');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        const beforeFailClose = runs();
+        await c.click(/^Stop$/, 'failing Stop during slow run');
+        await waitFor(() => c.ind._actionBusy === null && c.ind._rexSettling?.failed === true, 'Stop fails with settling armed');
+        c.close();
+        await sleep(600); // 500 ms timer expires while closed; slow run still active
+        ok(c.ind._rexErr !== null, 'Rex command error preserved while closed during reconciliation');
+        scenario('rex-stopped', 0.1);
+        c.open();
+        await waitFor(() => runs() > beforeFailClose && c.ind._proc === null && c.ind._rexSettling === null, 'reopen after failed Stop reconciles', 8000);
+        c.expectText(/Stopped/, 'reopen after failed Stop updates to real Stopped state');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        c.expectText(/simulated failure/, 'failed Stop error preserved across close/reopen reconciliation');
+        GLib.unlink(`${SC}/action-fail`);
+
+        // 3d) Successful Start followed by failed recheck marks Rex unverified (never stuck on checking…)
+        await c.show('rex-stopped');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        GLib.rename(`${HOME}/.local/bin/agent-usage`, `${HOME}/.local/bin/agent-usage.off`);
+        try {
+            await c.click(/^Start$/, 'Start before missing-collector recheck');
+            await waitFor(() => c.ind._actionBusy === null && c.ind._rexSettling !== null, 'Start succeeds');
+            await waitFor(() => c.ind._rexSettling?.unverified === true && c.ind._lastError !== null, 'missing-collector recheck marks unverified', 4000);
+            c.expectText(/Status unverified/, 'dock shows Status unverified after missing-collector recheck');
+            ok(!c.button(/^Start$/), 'stale Start button removed while unverified');
+            ok(!/checking…/.test(c.ind._status.text), `footer must not stick on checking: ${c.ind._status.text}`);
+            ok(/Collector not found · Rex unverified/.test(c.ind._status.text), `footer reports unverified Rex: ${c.ind._status.text}`);
+        } finally {
+            GLib.rename(`${HOME}/.local/bin/agent-usage.off`, `${HOME}/.local/bin/agent-usage`);
+        }
+    });
+
+    test('Rex', 'unreadable systemd keeps previously observed Rex unverified, isolates provider errors, and recovers on Refresh', async c => {
+        const rexText = () => visibleTexts(c.ind._rexHost).join('\n');
+
+        // 1) Never-seen Rex stays hidden on unreadable systemd
+        await c.show('healthy');
+        ok(!c.ind._rexHost.visible, 'Rex dock hidden on healthy (no Rex) snapshot');
+        await c.show('rex-unreadable');
+        ok(!c.ind._rexHost.visible, 'unreadable systemd keeps Rex dock hidden when Rex was never seen');
+
+        // 2) Previously observed Rex with NO command + partial/unreadable systemd becomes Status unverified (no one-click Stop!)
+        await c.show('rex-running');
+        await c.show('rex-unreadable');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        ok(c.ind._rexHost.visible, 'previously observed Rex stays visible on unreadable systemd without prior command');
+        ok(/Status unverified/.test(rexText()), 'dock marks Status unverified on unreadable systemd');
+        ok(/Could not verify current status/.test(rexText()), 'drawer explains unverified state without prior command');
+        ok(!c.button(/^Stop$/), 'no Stop button offered when systemd state is unreadable');
+        ok(/Rex status unverified/.test(c.ind._status.text), `clean footer text: ${c.ind._status.text}`);
+
+        // 3) Failed Rex Restart + unreadable systemd -> Status unverified with distinct Rex error;
+        //    unrelated failing Claude action with distinct error keeps Rex's error inside Rex's drawer!
+        await c.show('rex-running');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(150);
+        write(`${SC}/action-fail`, 'rex-restart-distinct-error');
+        scenario('rex-unreadable', 0.1);
+        await c.click(/^Restart$/, 'arm Restart before unreadable systemd');
+        await c.click(/Confirm restart/, 'confirm Restart before unreadable systemd');
+        await waitFor(() => c.ind._rexSettling?.unverified === true && c.ind._proc === null, 'unreadable post-command frame marks Rex unverified', 4000);
+        ok(c.ind._rexHost.visible, 'Rex dock stays visible when systemd is unreadable');
+        ok(/Status unverified/.test(rexText()), 'dock shows Status unverified on unreadable systemd');
+        ok(/Could not verify current status/.test(rexText()), 'drawer keeps recovery prompt on unreadable systemd');
+        ok(/rex-restart-distinct-error/.test(rexText()), 'Rex drawer shows Rex distinct error');
+        ok(!c.button(/^Restart$/) && !c.button(/^Stop$/), 'no Restart/Stop buttons while unverified');
+        ok(/Restart failed · Rex unverified/.test(c.ind._status.text), `footer reports Restart + Rex unverified: ${c.ind._status.text}`);
+
+        write(`${SC}/action-fail`, 'claude-start-distinct-error');
+        c.ind._runAction({
+            id: 'claude-start', label: 'Start server',
+            argv: ['systemctl', '--user', 'start', 'claude-remote-control.service'], done: 'Started',
+        });
+        await waitFor(() => c.ind._actionBusy === null && c.ind._actionErr?.id === 'claude-start', 'provider action fails while unverified');
+        ok(/rex-restart-distinct-error/.test(rexText()), 'Rex drawer keeps its own distinct error while unverified');
+        ok(!/claude-start-distinct-error/.test(rexText()), 'Claude error does not leak into Rex drawer');
+        ok(/Start server failed · Rex unverified/.test(c.ind._status.text), `footer explicitly names Rex unverified: ${c.ind._status.text}`);
+
+        // 4) Readable Refresh clears unverified AND Rex's independent error STILL survives another provider failure!
+        scenario('rex-failed', 0.1);
+        c.ind._refreshButton.emit('clicked', 1);
+        await waitFor(() => c.ind._proc === null && c.ind._rexSettling === null, 'Refresh recovers once systemd is reachable', 4000);
+        ok(/Service failed/.test(rexText()), 'Refresh restores verified Rex status after systemd recovery');
+        ok(/rex-restart-distinct-error/.test(rexText()), 'Rex error survives readable Refresh');
+
+        c.ind._runAction({
+            id: 'claude-start', label: 'Start server',
+            argv: ['systemctl', '--user', 'start', 'claude-remote-control.service'], done: 'Started',
+        });
+        await waitFor(() => c.ind._actionBusy === null && c.ind._actionErr?.id === 'claude-start', 'provider action fails after readable recheck');
+        ok(/rex-restart-distinct-error/.test(rexText()), 'Rex drawer STILL keeps its distinct error even after readable recheck + unrelated provider failure');
+        GLib.unlink(`${SC}/action-fail`);
+    });
+
+    test('Rex', 'failed: plain-English reason, red panel dot without altering provider tabs, reset-failed then start', async c => {
+        await c.show('rex-failed');
+        c.expectText(/Service failed/);
+        ok(c.ind._badge.visible && c.ind._badge.has_style_class_name('au-level-bad'), 'red panel dot on failed Rex');
+        ok(!c.ind._tabDots.claude.visible && !c.ind._tabDots.codex.visible && !c.ind._tabDots.gemini.visible,
+            'failed Rex never marks provider tabs as unhealthy');
+        eq(c.model('claude').level, 'ok', 'Claude tab stays healthy');
+
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        c.expectText(/Exited with an error · 2 restarts/);
+        c.expectNoText(/journalctl|exit-code/, 'no raw systemd jargon in failed drawer');
+        await c.click(/^Start$/, 'Start failed Rex');
+        await waitFor(() => /systemctl --user start rex\.socket rex\.service/.test(actions()), 'reset-failed then start');
+        const log = actions();
+        ok(log.includes('systemctl --user reset-failed rex.service rex.socket'), `missing reset-failed: ${log}`);
+        ok(log.indexOf('reset-failed') < log.indexOf('start rex.socket rex.service'), 'reset-failed before start');
+    });
+
+    test('Rex', 'Tailscale sign-in lights amber panel dot and opens validated URL; untrusted URLs are rejected', async c => {
+        await c.show('rex-login');
+        c.expectText(/Sign-in needed/);
+        ok(c.ind._badge.visible && c.ind._badge.has_style_class_name('au-level-warn'), 'amber panel dot on needs_login');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        const orig = Gio.AppInfo.launch_default_for_uri;
+        let opened = null;
+        Gio.AppInfo.launch_default_for_uri = uri => { opened = uri; return true; };
+        try {
+            await c.click(/Sign in to Tailscale/);
+        } finally {
+            Gio.AppInfo.launch_default_for_uri = orig;
+        }
+        eq(opened, 'https://login.tailscale.com/a/fake123', 'opened Tailscale login URL');
+
+        await c.show(custom('rex-badurls', 'rex-running', d => {
+            d.rex.tailscale.https_url = 'https://evil.example/rex';
+            d.rex.tailscale.login_url = 'https://evil.example/login';
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        ok(!c.button(/Copy Rex Tailscale address/), 'evil https_url rejected');
+        await c.show(custom('rex-badlogin', 'rex-login', d => {
+            d.rex.tailscale.login_url = 'https://evil.example/a/bad';
+        }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        ok(!c.button(/Sign in to Tailscale/), 'evil login_url rejected');
     });
 
     // ---------------- quit, and the AI Tracker app ----------------

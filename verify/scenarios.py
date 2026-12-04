@@ -220,3 +220,178 @@ cd["codex"]["workers"]["service"]["relay"] = {"name": "my-laptop", "status": "er
 cd["codex"]["workers"]["watchdog"]["relay_held_by"] = "Codex Desktop"
 cd["codex"]["workers"]["watchdog"]["last_message"] = "phone link held by Codex Desktop on this computer; not restarting"
 (out / "codexdesktop.json").write_text(json.dumps(cd))
+
+# ---------- shared Rex terminal server dock ----------
+def with_rex(base_sc, rex_obj):
+    s = copy.deepcopy(sc[base_sc])
+    s["rex"] = rex_obj
+    return s
+
+rex_running = with_rex("two", {
+    "installed": True,
+    "state": "running",
+    "since": now - (4 * H + 18 * 60),
+    "result": "success",
+    "restarts": 0,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": True,
+    "socket": "running",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": 1,
+    "terminals": 4,
+    "by_tool": {"claude": 2, "codex": 1, "gemini": 1},
+    "tailscale": {
+        "configured": True,
+        "state": "ready",
+        "hostname": "rex-fedora",
+        "https_url": "https://rex-fedora.tail624f02.ts.net",
+        "login_url": None,
+    },
+})
+(out / "rex-running.json").write_text(json.dumps(rex_running))
+
+rex_zero = with_rex("healthy", {
+    "installed": True,
+    "state": "running",
+    "since": now - 15 * 60,
+    "result": "success",
+    "restarts": 0,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": True,
+    "socket": "running",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": 0,
+    "terminals": 0,
+    "by_tool": {"claude": 0, "codex": 0, "gemini": 0},
+    "tailscale": {"configured": False, "state": "off", "hostname": None, "https_url": None, "login_url": None},
+})
+(out / "rex-zero.json").write_text(json.dumps(rex_zero))
+
+rex_standby = with_rex("healthy", {
+    "installed": True,
+    "state": "standby",
+    "since": None,
+    "result": "success",
+    "restarts": 0,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": True,
+    "socket": "listening",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": None,
+    "terminals": None,
+    "by_tool": {"claude": 0, "codex": 0, "gemini": 0},
+    "tailscale": {"configured": True, "state": "off", "hostname": "rex-fedora", "https_url": None, "login_url": None},
+})
+(out / "rex-standby.json").write_text(json.dumps(rex_standby))
+
+rex_stopped = with_rex("healthy", {
+    "installed": True,
+    "state": "stopped",
+    "since": None,
+    "result": "success",
+    "restarts": 0,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": False,
+    "socket": "dead",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": None,
+    "terminals": None,
+    "by_tool": {"claude": 0, "codex": 0, "gemini": 0},
+    "tailscale": {"configured": True, "state": "off", "hostname": "rex-fedora", "https_url": None, "login_url": None},
+})
+(out / "rex-stopped.json").write_text(json.dumps(rex_stopped))
+
+rex_login = with_rex("healthy", {
+    "installed": True,
+    "state": "running",
+    "since": now - 25 * 60,
+    "result": "success",
+    "restarts": 0,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": True,
+    "socket": "running",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": 1,
+    "terminals": 1,
+    "by_tool": {"claude": 1, "codex": 0, "gemini": 0},
+    "tailscale": {
+        "configured": True,
+        "state": "needs_login",
+        "hostname": "rex-fedora",
+        "https_url": None,
+        "login_url": "https://login.tailscale.com/a/fake123",
+    },
+})
+(out / "rex-login.json").write_text(json.dumps(rex_login))
+
+rex_failed = with_rex("healthy", {
+    "installed": True,
+    "state": "failed",
+    "since": None,
+    "result": "exit-code",
+    "restarts": 2,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": True,
+    "socket": "listening",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": None,
+    "terminals": None,
+    "by_tool": {"claude": 0, "codex": 0, "gemini": 0},
+    "tailscale": {"configured": True, "state": "off", "hostname": "rex-fedora", "https_url": None, "login_url": None},
+})
+(out / "rex-failed.json").write_text(json.dumps(rex_failed))
+
+rex_update = copy.deepcopy(rex_running)
+rex_update["rex"]["update_pending"] = True
+(out / "rex-update.json").write_text(json.dumps(rex_update))
+
+# Passive socket-activated Rex with --tailscale and no --extra-listen status socket:
+# never claims verified Tailscale readiness in the header; shows honest passive note in drawer.
+rex_passive = with_rex("two", {
+    "installed": True,
+    "state": "running",
+    "since": now - (4 * H + 18 * 60),
+    "result": "success",
+    "restarts": 0,
+    "has_socket": True,
+    "socket_usable": True,
+    "socket_active": True,
+    "socket": "running",
+    "enabled": "socket",
+    "persists": True,
+    "update_pending": False,
+    "sessions": None,
+    "terminals": 4,
+    "by_tool": {"claude": 2, "codex": 1, "gemini": 1},
+    "tailscale": {
+        "configured": True,
+        "state": "unprobed",
+        "hostname": "rex-fedora",
+        "https_url": None,
+        "login_url": None,
+    },
+})
+(out / "rex-running-passive.json").write_text(json.dumps(rex_passive))
+
+# Unreadable systemd query (e.g. unreachable user bus) with no ad-hoc Rex process:
+# never mistaken for confirmed absence when Rex was previously observed.
+rex_unreadable = with_rex("two", {"installed": None, "state": "unreadable"})
+(out / "rex-unreadable.json").write_text(json.dumps(rex_unreadable))
