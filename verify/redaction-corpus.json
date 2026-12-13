@@ -1,0 +1,1119 @@
+{
+  "explicit_keys": [
+    "token",
+    "access_token",
+    "accesstoken",
+    "refresh_token",
+    "refreshtoken",
+    "id_token",
+    "idtoken",
+    "api_key",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "x_api_key",
+    "xapikey",
+    "secret",
+    "client_secret",
+    "clientsecret",
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "authorization",
+    "proxy-authorization",
+    "proxy_authorization",
+    "proxyauthorization",
+    "cookie",
+    "set-cookie",
+    "set_cookie",
+    "setcookie",
+    "session",
+    "sessionid",
+    "sessiontoken",
+    "sid",
+    "auth",
+    "authtoken",
+    "bearertoken",
+    "sig",
+    "signature",
+    "credential",
+    "credentials",
+    "private_key",
+    "privatekey",
+    "jwt",
+    "oauth",
+    "bearer",
+    "key",
+    "x-amz-security-token",
+    "x_amz_security_token",
+    "xamzsecuritytoken",
+    "x-amz-signature",
+    "x_amz_signature",
+    "xamzsignature",
+    "x-goog-signature",
+    "x_goog_signature",
+    "xgoogsignature",
+    "x-goog-credential",
+    "x_goog_credential",
+    "xgoogcredential"
+  ],
+  "suffixes": [
+    "_token",
+    "-token",
+    "_secret",
+    "-secret",
+    "_key",
+    "-key",
+    "_password",
+    "-password",
+    "_passwd",
+    "-passwd",
+    "_pwd",
+    "-pwd",
+    "_passphrase",
+    "-passphrase",
+    "_cookie",
+    "-cookie",
+    "_credential",
+    "-credential",
+    "_credentials",
+    "-credentials",
+    "_authorization",
+    "-authorization",
+    "_signature",
+    "-signature",
+    "_auth",
+    "-auth",
+    "_sig",
+    "-sig",
+    "_sid",
+    "-sid",
+    "_session",
+    "-session"
+  ],
+  "token_prefixes": [
+    "sk-",
+    "ya29.",
+    "AIza",
+    "tskey-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-"
+  ],
+  "auth_schemes": [
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "apikey",
+    "api-key",
+    "oauth",
+    "oauth2",
+    "negotiate",
+    "ntlm",
+    "hoba",
+    "mutual",
+    "aws4-hmac-sha256",
+    "scram-sha-256",
+    "scram-sha-1",
+    "dpop",
+    "vapid",
+    "hawk",
+    "mac",
+    "signature"
+  ],
+  "canaries": [
+    {
+      "name": "kv_auth_bearer",
+      "input": "c01 authorization=Bearer CANARY_KV_BEARER",
+      "forbidden": ["CANARY_KV_BEARER"],
+      "must_contain": ["c01"]
+    },
+    {
+      "name": "kv_proxy_auth_basic",
+      "input": "c02 proxy_authorization = Basic CANARY_PROXY_BASIC",
+      "forbidden": ["CANARY_PROXY_BASIC"],
+      "must_contain": ["c02"]
+    },
+    {
+      "name": "json_credentials_array",
+      "input": "c03 {\"credentials\":[\"CANARY_ARRAY_ONE\",\"CANARY_ARRAY_TWO\"]}",
+      "forbidden": ["CANARY_ARRAY_ONE", "CANARY_ARRAY_TWO"],
+      "must_contain": ["c03"]
+    },
+    {
+      "name": "env_github_token",
+      "input": "c04 GITHUB_TOKEN=CANARY_GH_ENV",
+      "forbidden": ["CANARY_GH_ENV"],
+      "must_contain": ["c04"]
+    },
+    {
+      "name": "suffix_app_session",
+      "input": "c05 app_session=CANARY_APP_SESS",
+      "forbidden": ["CANARY_APP_SESS"],
+      "must_contain": ["c05"]
+    },
+    {
+      "name": "suffix_user_sid",
+      "input": "c06 user_sid=CANARY_USER_SID",
+      "forbidden": ["CANARY_USER_SID"],
+      "must_contain": ["c06"]
+    },
+    {
+      "name": "suffix_url_sig",
+      "input": "c07 url_sig=CANARY_URL_SIG",
+      "forbidden": ["CANARY_URL_SIG"],
+      "must_contain": ["c07"]
+    },
+    {
+      "name": "suffix_custom_authorization",
+      "input": "c08 custom_authorization=Bearer CANARY_CUSTOM_AUTH",
+      "forbidden": ["CANARY_CUSTOM_AUTH"],
+      "must_contain": ["c08"]
+    },
+    {
+      "name": "quoted_key_unquoted_bearer",
+      "input": "c09 \"authorization\": Bearer CANARY_QUOTED_UNQ_BEARER",
+      "forbidden": ["CANARY_QUOTED_UNQ_BEARER"],
+      "must_contain": ["c09"]
+    },
+    {
+      "name": "json_quoted_key_unquoted_bearer",
+      "input": "c10 {\"authorization\": Bearer CANARY_JSON_UNQ_AUTH}",
+      "forbidden": ["CANARY_JSON_UNQ_AUTH"],
+      "must_contain": ["c10"]
+    },
+    {
+      "name": "json_msg_embedded_bearer",
+      "input": "c11 {\"message\":\"Bearer CANARY_JSON_BEARER\"}",
+      "forbidden": ["CANARY_JSON_BEARER"],
+      "must_contain": ["c11"]
+    },
+    {
+      "name": "json_error_embedded_basic",
+      "input": "c12 {\"error\":\"Basic CANARY_JSON_BASIC==\"}",
+      "forbidden": ["CANARY_JSON_BASIC"],
+      "must_contain": ["c12"]
+    },
+    {
+      "name": "kv_quoted_bearer",
+      "input": "c13 err=\"Bearer CANARY_QUOTED_BEARER\"",
+      "forbidden": ["CANARY_QUOTED_BEARER"],
+      "must_contain": ["c13"]
+    },
+    {
+      "name": "json_msg_sk_key",
+      "input": "c14 {\"msg\":\"sk-ant-api99123456\"}",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c14"]
+    },
+    {
+      "name": "json_msg_ghp_key",
+      "input": "c15 {\"msg\":\"ghp_1234567890abcdef\"}",
+      "forbidden": ["ghp_1234567890abcdef"],
+      "must_contain": ["c15"]
+    },
+    {
+      "name": "json_msg_ya29_key",
+      "input": "c16 {\"msg\":\"ya29.a0AfH6SM12345\"}",
+      "forbidden": ["ya29.a0AfH6SM12345"],
+      "must_contain": ["c16"]
+    },
+    {
+      "name": "json_msg_aiza_key",
+      "input": "c17 {\"msg\":\"AIzaSyD12345678901234567890\"}",
+      "forbidden": ["AIzaSyD12345678901234567890"],
+      "must_contain": ["c17"]
+    },
+    {
+      "name": "json_msg_tskey",
+      "input": "c18 {\"msg\":\"tskey-auth-k1234567890CNTRL\"}",
+      "forbidden": ["tskey-auth-k1234567890CNTRL"],
+      "must_contain": ["c18"]
+    },
+    {
+      "name": "json_msg_slack_xoxa_xoxr_xoxs",
+      "input": "c19 {\"msg\":\"xoxa-1234567890ab xoxr-1234567890cd xoxs-1234567890ef\"}",
+      "forbidden": ["xoxa-1234567890ab", "xoxr-1234567890cd", "xoxs-1234567890ef"],
+      "must_contain": ["c19"]
+    },
+    {
+      "name": "json_msg_jwt_3seg",
+      "input": "c20 {\"msg\":\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\"}",
+      "forbidden": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJDQU5BUllfSldUIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
+      "must_contain": ["c20"]
+    },
+    {
+      "name": "jwt_3seg_mid_sig_truncated",
+      "input": "c21 cut eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUMyJ9.abc",
+      "forbidden": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJDQU5BUllfSldUMyJ9"],
+      "must_contain": ["c21"]
+    },
+    {
+      "name": "jwt_2seg_non_eyj_payload",
+      "input": "c22 eyJhbGciOiJIUzI1NiJ9.eyAgInN1YiI6IkNBTkFSWV9KV1QyIn0",
+      "forbidden": ["eyJhbGciOiJIUzI1NiJ9", "eyAgInN1YiI6IkNBTkFSWV9KV1QyIn0"],
+      "must_contain": ["c22"]
+    },
+    {
+      "name": "non_secret_kv_sk_token",
+      "input": "c23 val=sk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c23"]
+    },
+    {
+      "name": "non_secret_kv_jwt",
+      "input": "c24 val=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      "forbidden": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJDQU5BUllfSldUIn0"],
+      "must_contain": ["c24"]
+    },
+    {
+      "name": "colon_delimited_sk",
+      "input": "c25 error:sk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c25"]
+    },
+    {
+      "name": "url_path_embedded_sk",
+      "input": "c26 https://api.example.com/v1/sk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c26"]
+    },
+    {
+      "name": "yaml_indented_plain_end",
+      "input": "c27 password:\n  CANARY_YAML_PLAIN",
+      "forbidden": ["CANARY_YAML_PLAIN"],
+      "must_contain": ["c27"]
+    },
+    {
+      "name": "yaml_block_scalar_literal_end",
+      "input": "c28 password: |\n  CANARY_YAML_PIPE\n  CANARY_YAML_PIPE_2",
+      "forbidden": ["CANARY_YAML_PIPE", "CANARY_YAML_PIPE_2"],
+      "must_contain": ["c28"]
+    },
+    {
+      "name": "yaml_block_scalar_folded_with_tail",
+      "input": "client_secret: >-\n  CANARY_YAML_FOLD\nc29 status: ok",
+      "forbidden": ["CANARY_YAML_FOLD"],
+      "must_contain": ["c29"]
+    },
+    {
+      "name": "json_escaped_quote_secret",
+      "input": "c30 {\"msg\":\"password: \\\"CANARY_ESC_Q\\\"\"}",
+      "forbidden": ["CANARY_ESC_Q"],
+      "must_contain": ["c30"]
+    },
+    {
+      "name": "bearer_leading_slash_opaque",
+      "input": "c31 {\"error\":\"Bearer /CANARY_7v==\"}",
+      "forbidden": ["CANARY_7v"],
+      "must_contain": ["c31"]
+    },
+    {
+      "name": "jwt_3seg_trailing_period",
+      "input": "c32 Invalid token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.",
+      "forbidden": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJDQU5BUllfSldUMyJ9"],
+      "must_contain": ["c32"]
+    },
+    {
+      "name": "jwt_2seg_trailing_period",
+      "input": "c33 Invalid token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUMiJ9.",
+      "forbidden": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJDQU5BUllfSldUMiJ9"],
+      "must_contain": ["c33"]
+    },
+    {
+      "name": "jwt_3seg_trailing_bang",
+      "input": "c34 Invalid token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c!",
+      "forbidden": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJDQU5BUllfSldUMyJ9"],
+      "must_contain": ["c34"]
+    },
+    {
+      "name": "json_multiline_scalar_password",
+      "input": "c35 {\"password\":\n123456}",
+      "forbidden": ["123456"],
+      "must_contain": ["c35"]
+    },
+    {
+      "name": "yaml_blank_line_before_indented_secret",
+      "input": "c36 password:\n\n  CANARY_LATE",
+      "forbidden": ["CANARY_LATE"],
+      "must_contain": ["c36"]
+    },
+    {
+      "name": "ansi_colored_sk_token",
+      "input": "c37 \u001b[31msk-ant-api99123456\u001b[0m",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c37"]
+    },
+    {
+      "name": "yaml_authorization_block_scalar",
+      "input": "c38 authorization: |-\n  CANARY_AUTH_BODY",
+      "forbidden": ["CANARY_AUTH_BODY"],
+      "must_contain": ["c38"]
+    },
+    {
+      "name": "token_kv_bearer_scheme",
+      "input": "c39 token=Bearer CANARY_TOK_BEARER",
+      "forbidden": ["CANARY_TOK_BEARER"],
+      "must_contain": ["c39"]
+    },
+    {
+      "name": "json_token_unquoted_bearer",
+      "input": "c40 {\"token\": Bearer CANARY_JTOK_BEARER}",
+      "forbidden": ["CANARY_JTOK_BEARER"],
+      "must_contain": ["c40"]
+    },
+    {
+      "name": "secret_colon_basic",
+      "input": "c41 secret: Basic CANARY_SEC_BASIC",
+      "forbidden": ["CANARY_SEC_BASIC"],
+      "must_contain": ["c41"]
+    },
+    {
+      "name": "json_authorization_digest_multiword",
+      "input": "c42 {\"authorization\": Digest username=\"bob\", nonce=\"CANARY_NONCE\", response=\"CANARY_RESP\"}",
+      "forbidden": ["CANARY_NONCE", "CANARY_RESP"],
+      "must_contain": ["c42"]
+    },
+    {
+      "name": "authorization_custom_scheme",
+      "input": "c43 authorization=CustomScheme CANARY_CUSTOM_SCH",
+      "forbidden": ["CANARY_CUSTOM_SCH"],
+      "must_contain": ["c43"]
+    },
+    {
+      "name": "json_in_json_triple_backslash_quote",
+      "input": "c44 {\"err\":\"{\\\"password\\\":\\\"abc\\\\\\\"CANARY_INNER_ESC\\\"}\"}",
+      "forbidden": ["CANARY_INNER_ESC"],
+      "must_contain": ["c44"]
+    },
+    {
+      "name": "authorization_custom_scheme_base64_pad",
+      "input": "c45 authorization=CustomScheme Q0FOQVJZX1RFU1Q=",
+      "forbidden": ["Q0FOQVJZX1RFU1Q"],
+      "must_contain": ["c45"]
+    },
+    {
+      "name": "auth_literal_custom_scheme",
+      "input": "c46 auth=CustomScheme CANARY_AUTH_LIT",
+      "forbidden": ["CANARY_AUTH_LIT"],
+      "must_contain": ["c46"]
+    },
+    {
+      "name": "token_oauth2_scheme",
+      "input": "c47 token=OAuth2 CANARY_OAUTH2_VAL",
+      "forbidden": ["CANARY_OAUTH2_VAL"],
+      "must_contain": ["c47"]
+    },
+    {
+      "name": "token_hawk_scheme",
+      "input": "c48 token=Hawk CANARY_HAWK_VAL",
+      "forbidden": ["CANARY_HAWK_VAL"],
+      "must_contain": ["c48"]
+    },
+    {
+      "name": "ansi_colon_sgr_truecolor_sk",
+      "input": "c49 \u001b[38:2::255:0:0msk-ant-api99123456\u001b[0m",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c49"]
+    },
+    {
+      "name": "bidi_override_prefixed_sk",
+      "input": "c50 \u202esk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c50"]
+    },
+    {
+      "name": "yaml_comment_only_value_line",
+      "input": "c51 password: # note\n  CANARY_YAML_COMMENT",
+      "forbidden": ["CANARY_YAML_COMMENT"],
+      "must_contain": ["c51"]
+    },
+    {
+      "name": "yaml_doubled_single_quote",
+      "input": "c52 password: 'a''CANARY_YAML_SQ'",
+      "forbidden": ["CANARY_YAML_SQ"],
+      "must_contain": ["c52"]
+    },
+    {
+      "name": "json_camelcase_access_refresh_tokens",
+      "input": "c53 {\"accessToken\":\"CANARY_CAMEL_A\",\"refreshToken\":\"CANARY_CAMEL_B\"}",
+      "forbidden": ["CANARY_CAMEL_A", "CANARY_CAMEL_B"],
+      "must_contain": ["c53"]
+    },
+    {
+      "name": "json_multiline_indented_array",
+      "input": "c54 {\"credentials\":\n  [\n\"CANARY_ML_ARR_1\",\n\"CANARY_ML_ARR_2\"\n]}",
+      "forbidden": ["CANARY_ML_ARR_1", "CANARY_ML_ARR_2"],
+      "must_contain": ["c54"]
+    },
+    {
+      "name": "ansi_unterminated_osc_before_csi",
+      "input": "c55 \u001b]bad\u001b[31msk-ant-api99123456\u001b[0m",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c55"]
+    },
+    {
+      "name": "yaml_block_header_then_second_cookie",
+      "input": "c56 Cookie: | # Cookie: sid=CANARY_CKA; other=CANARY_CKB",
+      "forbidden": ["CANARY_CKA", "CANARY_CKB"],
+      "must_contain": ["c56"]
+    },
+    {
+      "name": "auth_oauth_quoted_param",
+      "input": "c57 authorization=OAuth oauth_token=\"CANARY_OAUTH\"",
+      "forbidden": ["CANARY_OAUTH"],
+      "must_contain": ["c57"]
+    },
+    {
+      "name": "token_hawk_multi_params",
+      "input": "c58 token=Hawk id=\"demo\", nonce=\"CANARY_NONCE\", mac=\"CANARY_MAC\"",
+      "forbidden": ["CANARY_NONCE", "CANARY_MAC"],
+      "must_contain": ["c58"]
+    },
+    {
+      "name": "auth_custom_scheme_padded_period",
+      "input": "c59 auth=CustomScheme Q0FOQVJZX1RFU1Q=.",
+      "forbidden": ["Q0FOQVJZX1RFU1Q"],
+      "must_contain": ["c59"]
+    },
+    {
+      "name": "auth_bearer_followed_by_password_kv",
+      "input": "c60 authorization=Bearer password=\"CANARY_NEXT\"",
+      "forbidden": ["CANARY_NEXT"],
+      "must_contain": ["c60"]
+    },
+    {
+      "name": "c1_csi_colon_sgr_sk",
+      "input": "c61 warn \u009b38:2::255:0:0msk-ant-api99123456\u009b0m",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c61"]
+    },
+    {
+      "name": "embedded_control_in_key_name",
+      "input": "c62 warn pass\u0007word=CANARY_CTL",
+      "forbidden": ["CANARY_CTL"],
+      "must_contain": ["c62"]
+    },
+    {
+      "name": "yaml_plain_multiword_password",
+      "input": "c63 password: alpha CANARY_WORD",
+      "forbidden": ["CANARY_WORD"],
+      "must_contain": ["c63"]
+    },
+    {
+      "name": "yaml_plain_multiline_continuation",
+      "input": "c64 password: first\n  CANARY_TAIL",
+      "forbidden": ["CANARY_TAIL"],
+      "must_contain": ["c64"]
+    },
+    {
+      "name": "yaml_intervening_comment_lines",
+      "input": "c65 password: # note\n# another note\n  CANARY_BODY",
+      "forbidden": ["CANARY_BODY"],
+      "must_contain": ["c65"]
+    },
+    {
+      "name": "folded_authorization_header",
+      "input": "c66 Authorization: Bearer\r\n CANARY_FOLD",
+      "forbidden": ["CANARY_FOLD"],
+      "must_contain": ["c66"]
+    },
+    {
+      "name": "auth_bearer_spaced_eq_quoted_secret",
+      "input": "c67 authorization=Bearer password= \"CANARY_SPACED_EQ_Q\"",
+      "forbidden": ["CANARY_SPACED_EQ_Q"],
+      "must_contain": ["c67"]
+    },
+    {
+      "name": "auth_bearer_colon_unquoted_secret",
+      "input": "c68 authorization=Bearer password: CANARY_COLON_UNQ",
+      "forbidden": ["CANARY_COLON_UNQ"],
+      "must_contain": ["c68"]
+    },
+    {
+      "name": "auth_bearer_colon_quoted_secret",
+      "input": "c69 authorization=Bearer password: \"CANARY_COLON_Q\"",
+      "forbidden": ["CANARY_COLON_Q"],
+      "must_contain": ["c69"]
+    },
+    {
+      "name": "auth_bearer_both_spaces_eq_quoted",
+      "input": "c70 authorization=Bearer password = \"CANARY_BOTH_SP\"",
+      "forbidden": ["CANARY_BOTH_SP"],
+      "must_contain": ["c70"]
+    },
+    {
+      "name": "auth_bearer_spaced_eq_unquoted",
+      "input": "c71 authorization=Bearer password= CANARY_SPACED_UNQ",
+      "forbidden": ["CANARY_SPACED_UNQ"],
+      "must_contain": ["c71"]
+    },
+    {
+      "name": "auth_bearer_tab_separated_secret",
+      "input": "c72 authorization=Bearer password\t=\t\"CANARY_TAB_Q\"",
+      "forbidden": ["CANARY_TAB_Q"],
+      "must_contain": ["c72"]
+    },
+    {
+      "name": "auth_bearer_quoted_key_secret",
+      "input": "c73 authorization=Bearer \"password\":\"CANARY_QKEY\"",
+      "forbidden": ["CANARY_QKEY"],
+      "must_contain": ["c73"]
+    },
+    {
+      "name": "auth_custom_scheme_quoted_params",
+      "input": "c74 auth=CustomScheme id=\"CANARY_CUST_ID\", nonce=\"CANARY_CUST_NONCE\"",
+      "forbidden": ["CANARY_CUST_ID", "CANARY_CUST_NONCE"],
+      "must_contain": ["c74"]
+    },
+    {
+      "name": "auth_apikey_quoted_params",
+      "input": "c75 authorization=ApiKey id=\"CANARY_API_ID\", nonce=\"CANARY_API_NONCE\"",
+      "forbidden": ["CANARY_API_ID", "CANARY_API_NONCE"],
+      "must_contain": ["c75"]
+    },
+    {
+      "name": "c1_dcs_bel_terminated_key_split",
+      "input": "c76 warn pass\u0090text\u0007word=CANARY_DCS_BEL",
+      "forbidden": ["CANARY_DCS_BEL"],
+      "must_contain": ["c76"]
+    },
+    {
+      "name": "c1_malformed_csi_bel_before_sk",
+      "input": "c77 warn \u009b31\u0007sk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c77"]
+    },
+    {
+      "name": "yaml_literal_block_indented_hash_body",
+      "input": "c78 password: |-\n  #CANARY_HASH_BODY",
+      "forbidden": ["CANARY_HASH_BODY"],
+      "must_contain": ["c78"]
+    },
+    {
+      "name": "yaml_plain_comma_tail",
+      "input": "c79 password: alpha, CANARY_COMMA_TAIL",
+      "forbidden": ["CANARY_COMMA_TAIL"],
+      "must_contain": ["c79"]
+    },
+    {
+      "name": "yaml_plain_comma_preserves_benign_field",
+      "input": "c80 password: alpha, CANARY_COMMA_KEEP, host=prod-box",
+      "forbidden": ["CANARY_COMMA_KEEP"],
+      "must_contain": ["c80", "host=prod-box"]
+    },
+    {
+      "name": "yaml_quoted_key_multiline_plain",
+      "input": "c81 \"password\": first\n  CANARY_QKEY_ML",
+      "forbidden": ["CANARY_QKEY_ML"],
+      "must_contain": ["c81"]
+    },
+    {
+      "name": "yaml_auth_prefixed_multiline_and_third_word",
+      "input": "c82 token: Bearer first CANARY_THIRD\n  CANARY_AUTH_ML",
+      "forbidden": ["CANARY_THIRD", "CANARY_AUTH_ML"],
+      "must_contain": ["c82"]
+    },
+    {
+      "name": "yaml_plain_interior_quoted_and_apostrophe",
+      "input": "c83 password: it's my \"CANARY_QUOTED\" CANARY_APOS phrase",
+      "forbidden": ["CANARY_QUOTED", "CANARY_APOS"],
+      "must_contain": ["c83"]
+    },
+    {
+      "name": "esc_3byte_charset_tput_sgr0_sk",
+      "input": "c84 \u001b(Bsk-ant-api99123456\u001b[m",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c84"]
+    },
+    {
+      "name": "esc_2byte_save_cursor_sk",
+      "input": "c85 \u001b7sk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c85"]
+    },
+    {
+      "name": "fffd_replacement_char_prefix_sk",
+      "input": "c86 \ufffdsk-ant-api99123456",
+      "forbidden": ["sk-ant-api99123456"],
+      "must_contain": ["c86"]
+    },
+    {
+      "name": "auth_apikey_single_unquoted_param",
+      "input": "c87 authorization=ApiKey id=CANARY_API_UNQ",
+      "forbidden": ["CANARY_API_UNQ"],
+      "must_contain": ["c87"]
+    },
+    {
+      "name": "auth_custom_scheme_spaced_quoted_params",
+      "input": "c88 auth=CustomScheme id= \"CANARY_SP_ID\", nonce=\"CANARY_SP_NONCE\"",
+      "forbidden": ["CANARY_SP_ID", "CANARY_SP_NONCE"],
+      "must_contain": ["c88"]
+    },
+    {
+      "name": "auth_custom_scheme_both_spaces_eq_quoted",
+      "input": "c89 authorization=CustomScheme id = \"CANARY_EQ_SP\"",
+      "forbidden": ["CANARY_EQ_SP"],
+      "must_contain": ["c89"]
+    },
+    {
+      "name": "auth_custom_scheme_unquoted_comma_params",
+      "input": "c90 authorization=CustomScheme id=CANARY_U1, nonce=CANARY_U2",
+      "forbidden": ["CANARY_U1", "CANARY_U2"],
+      "must_contain": ["c90"]
+    },
+    {
+      "name": "auth_custom_scheme_secret_first_param_comma",
+      "input": "c91 auth=CustomScheme token=\"CANARY_P_TOK\", nonce=\"CANARY_P_NONCE\"",
+      "forbidden": ["CANARY_P_TOK", "CANARY_P_NONCE"],
+      "must_contain": ["c91"]
+    },
+    {
+      "name": "auth_bearer_preserves_unrelated_kv",
+      "input": "c92 authorization=Bearer CANARY_BEAR_TOK host=prod-box",
+      "forbidden": ["CANARY_BEAR_TOK"],
+      "must_contain": ["c92", "host=prod-box"]
+    },
+    {
+      "name": "yaml_plain_comma_multiline_lf",
+      "input": "c93 password: first,\n  CANARY_COMMA_LF",
+      "forbidden": ["CANARY_COMMA_LF"],
+      "must_contain": ["c93"]
+    },
+    {
+      "name": "yaml_plain_comma_multiline_crlf",
+      "input": "c94 password: first,\r\n  CANARY_COMMA_CRLF",
+      "forbidden": ["CANARY_COMMA_CRLF"],
+      "must_contain": ["c94"]
+    },
+    {
+      "name": "yaml_plain_semicolon_value",
+      "input": "c95 password: first;CANARY_SEMI_TAIL",
+      "forbidden": ["CANARY_SEMI_TAIL"],
+      "must_contain": ["c95"]
+    },
+    {
+      "name": "yaml_plain_attached_double_quote",
+      "input": "c96 password: a\"CANARY_EMBED\"phrase CANARY_AFTER",
+      "forbidden": ["CANARY_EMBED", "CANARY_AFTER"],
+      "must_contain": ["c96"]
+    },
+    {
+      "name": "yaml_plain_trailing_apostrophe",
+      "input": "c97 password: users' CANARY_AFTER_APOS",
+      "forbidden": ["CANARY_AFTER_APOS"],
+      "must_contain": ["c97"]
+    },
+    {
+      "name": "yaml_plain_paren_and_amp",
+      "input": "c98 password: alpha(x) CANARY_PAREN &CANARY_AMP",
+      "forbidden": ["CANARY_PAREN", "CANARY_AMP"],
+      "must_contain": ["c98"]
+    },
+    {
+      "name": "cookie_header_single_line_hash_semicolon",
+      "input": "c99 Cookie: # CANARY_CK1; custom=CANARY_CK2",
+      "forbidden": ["CANARY_CK1", "CANARY_CK2"],
+      "must_contain": ["c99"]
+    },
+    {
+      "name": "auth_apikey_right_spaced_unquoted",
+      "input": "c100 authorization=ApiKey id= CANARY_R14_A",
+      "forbidden": ["CANARY_R14_A"],
+      "must_contain": ["c100"]
+    },
+    {
+      "name": "auth_custom_right_spaced_unquoted_comma",
+      "input": "c101 authorization=CustomScheme id= CANARY_R14_B, nonce=CANARY_R14_C",
+      "forbidden": ["CANARY_R14_B", "CANARY_R14_C"],
+      "must_contain": ["c101"]
+    },
+    {
+      "name": "json_embedded_custom_auth_escaped_quotes",
+      "input": "c102 {\"msg\":\"auth=CustomScheme id=\\\"CANARY_ESC_ID\\\", nonce=\\\"CANARY_ESC_NONCE\\\"\"}",
+      "forbidden": ["CANARY_ESC_ID", "CANARY_ESC_NONCE"],
+      "must_contain": ["c102"]
+    },
+    {
+      "name": "json_embedded_apikey_escaped_quotes",
+      "input": "c103 {\"msg\":\"authorization=ApiKey id=\\\"CANARY_ESC_API\\\"\"}",
+      "forbidden": ["CANARY_ESC_API"],
+      "must_contain": ["c103"]
+    },
+    {
+      "name": "auth_token_scheme_single_unquoted_param",
+      "input": "c104 authorization=Token id=CANARY_TOK_ID",
+      "forbidden": ["CANARY_TOK_ID"],
+      "must_contain": ["c104"]
+    },
+    {
+      "name": "json_embedded_yaml_preserves_next_field",
+      "input": "c105 {\"msg\":\"password: CANARY_JYAML\",\"ok\":\"yes\"}",
+      "forbidden": ["CANARY_JYAML"],
+      "must_contain": ["c105", "\"ok\":\"yes\""]
+    },
+    {
+      "name": "yaml_plain_semicolon_multiline_lf",
+      "input": "c106 password: first;\n  CANARY_SEMI_LF",
+      "forbidden": ["CANARY_SEMI_LF"],
+      "must_contain": ["c106"]
+    },
+    {
+      "name": "yaml_plain_semicolon_multiline_crlf",
+      "input": "c107 password: first;\r\n  CANARY_SEMI_CRLF",
+      "forbidden": ["CANARY_SEMI_CRLF"],
+      "must_contain": ["c107"]
+    },
+    {
+      "name": "yaml_plain_embedded_brackets",
+      "input": "c108 password: first[foo]CANARY_BRACKET",
+      "forbidden": ["CANARY_BRACKET"],
+      "must_contain": ["c108"]
+    },
+    {
+      "name": "yaml_plain_embedded_brackets_spaced",
+      "input": "c109 password: first[foo] CANARY_BRACKET_SP",
+      "forbidden": ["CANARY_BRACKET_SP"],
+      "must_contain": ["c109"]
+    },
+    {
+      "name": "auth_custom_scheme_single_right_spaced",
+      "input": "c110 authorization=CustomScheme id= CANARY_CS_SP",
+      "forbidden": ["CANARY_CS_SP"],
+      "must_contain": ["c110"]
+    },
+    {
+      "name": "auth_custom_scheme_single_unquoted",
+      "input": "c111 authorization=CustomScheme id=CANARY_CS_UNQ",
+      "forbidden": ["CANARY_CS_UNQ"],
+      "must_contain": ["c111"]
+    },
+    {
+      "name": "auth_token_padded_then_quoted_secret",
+      "input": "c112 authorization=Token Q0FOQVJZX1RFU1Q= password=\"CANARY_PW_Q\"",
+      "forbidden": ["Q0FOQVJZX1RFU1Q", "CANARY_PW_Q"],
+      "must_contain": ["c112"]
+    },
+    {
+      "name": "auth_token_padded_then_colon_secret",
+      "input": "c113 authorization=Token Q0FOQVJZX1RFU1Q= password: CANARY_PW_COL",
+      "forbidden": ["Q0FOQVJZX1RFU1Q", "CANARY_PW_COL"],
+      "must_contain": ["c113"]
+    },
+    {
+      "name": "auth_token_padded_then_spaced_eq_secret",
+      "input": "c114 authorization=Token Q0FOQVJZX1RFU1Q= password= CANARY_PW_SP",
+      "forbidden": ["Q0FOQVJZX1RFU1Q", "CANARY_PW_SP"],
+      "must_contain": ["c114"]
+    },
+    {
+      "name": "auth_apikey_empty_param_then_secret",
+      "input": "c115 authorization=ApiKey id= password=\"CANARY_API_PW\"",
+      "forbidden": ["CANARY_API_PW"],
+      "must_contain": ["c115"]
+    },
+    {
+      "name": "auth_apikey_spaced_empty_param_then_secret",
+      "input": "c116 authorization=ApiKey id = password=\"CANARY_API_SP_PW\"",
+      "forbidden": ["CANARY_API_SP_PW"],
+      "must_contain": ["c116"]
+    },
+    {
+      "name": "auth_token_padded_preserves_host",
+      "input": "c117 authorization=Token Q0FOQVJZX1RFU1Q= host=prod-box",
+      "forbidden": ["Q0FOQVJZX1RFU1Q"],
+      "must_contain": ["c117", "host=prod-box"]
+    },
+    {
+      "name": "yaml_enclosing_flow_nested_bracket",
+      "input": "c118 [password: first[foo]CANARY_ARR]",
+      "forbidden": ["CANARY_ARR"],
+      "must_contain": ["c118"]
+    },
+    {
+      "name": "yaml_block_embedded_braces",
+      "input": "c119 password: first{foo}CANARY_BRACE",
+      "forbidden": ["CANARY_BRACE"],
+      "must_contain": ["c119"]
+    },
+    {
+      "name": "yaml_semicolon_assignment_continuation_eq",
+      "input": "c120 password: first;\n  body=CANARY_CONT_EQ",
+      "forbidden": ["CANARY_CONT_EQ"],
+      "must_contain": ["c120"]
+    },
+    {
+      "name": "yaml_semicolon_assignment_continuation_colon",
+      "input": "c121 password: first;\r\n  extra:CANARY_CONT_COL",
+      "forbidden": ["CANARY_CONT_COL"],
+      "must_contain": ["c121"]
+    },
+    {
+      "name": "yaml_indented_comment_shallower_continuation",
+      "input": "c122   secret: first,\n# password: second,\n CANARY_SHALLOW_1",
+      "forbidden": ["CANARY_SHALLOW_1"],
+      "must_contain": ["c122"]
+    },
+    {
+      "name": "yaml_indented_comment_shallower_seq_continuation",
+      "input": "c123   #pwd: x,\n#pwd: x,\n- CANARY_SHALLOW_SEQ",
+      "forbidden": ["CANARY_SHALLOW_SEQ"],
+      "must_contain": ["c123"]
+    },
+    {
+      "name": "auth_bearer_padded_then_quoted_prose",
+      "input": "c124 authorization=Bearer Q0FOQVJZX1RFU1Q= \"expired\"",
+      "forbidden": ["Q0FOQVJZX1RFU1Q"],
+      "must_contain": ["c124", "expired"]
+    },
+    {
+      "name": "auth_custom_scheme_padded_param_then_comma_prose",
+      "input": "c125 authorization=CustomScheme id=Q0FOQVJZX1RFU1Q= failed, reason=denied",
+      "forbidden": ["Q0FOQVJZX1RFU1Q"],
+      "must_contain": ["c125"]
+    },
+    {
+      "name": "auth_apikey_unspaced_urn_and_nonce",
+      "input": "c126 authorization=ApiKey id=urn:CANARY_1, nonce=CANARY_2",
+      "forbidden": ["CANARY_1", "CANARY_2"],
+      "must_contain": ["c126"]
+    },
+    {
+      "name": "auth_apikey_unspaced_colon_value",
+      "input": "c127 authorization=ApiKey id=user:CANARY_SECRET",
+      "forbidden": ["CANARY_SECRET"],
+      "must_contain": ["c127"]
+    },
+    {
+      "name": "auth_custom_scheme_unspaced_urn_value",
+      "input": "c128 authorization=CustomScheme id=urn:CANARY_1",
+      "forbidden": ["CANARY_1"],
+      "must_contain": ["c128"]
+    },
+    {
+      "name": "auth_custom_scheme_unspaced_eq_value",
+      "input": "c129 authorization=CustomScheme id=a=CANARY_SECRET",
+      "forbidden": ["CANARY_SECRET"],
+      "must_contain": ["c129"]
+    },
+    {
+      "name": "auth_token_unspaced_colon_param",
+      "input": "c130 authorization=Token id=user:CANARY_TOK",
+      "forbidden": ["CANARY_TOK"],
+      "must_contain": ["c130"]
+    },
+    {
+      "name": "auth_apikey_quoted_param_with_colon_suffix",
+      "input": "c131 authorization=ApiKey id=\"CANARY_Q\":extra",
+      "forbidden": ["CANARY_Q"],
+      "must_contain": ["c131"]
+    },
+    {
+      "name": "auth_apikey_unspaced_nested_eq_quoted_secret",
+      "input": "c132 authorization=ApiKey id=password=\"CANARY_PW\"",
+      "forbidden": ["CANARY_PW"],
+      "must_contain": ["c132"]
+    },
+    {
+      "name": "unquoted_double_hyphen_prefixed_key",
+      "input": "c133 Acme --api-key=CANARY_ORG_FLAG",
+      "forbidden": ["CANARY_ORG_FLAG"],
+      "must_contain": ["c133", "Acme"]
+    },
+    {
+      "name": "unquoted_underscore_prefixed_key",
+      "input": "c134 Acme _service_token=CANARY_ORG_UND",
+      "forbidden": ["CANARY_ORG_UND"],
+      "must_contain": ["c134", "Acme"]
+    },
+    {
+      "name": "yaml_seq_semicolon_preserves_sibling_mapping_key",
+      "input": "- password: CANARY_YAML_SEQ;\n  host: prod-box-c135",
+      "forbidden": ["CANARY_YAML_SEQ"],
+      "must_contain": ["host: prod-box-c135"]
+    },
+    {
+      "name": "unquoted_single_word_flag_and_underscore_secret_keys",
+      "input": "c136 Acme --token=CANARY_FLAG_TOK _password=CANARY_UND_PW",
+      "forbidden": ["CANARY_FLAG_TOK", "CANARY_UND_PW"],
+      "must_contain": ["c136", "Acme"]
+    },
+    {
+      "name": "auth_apikey_spaced_colon_param_and_nonce",
+      "input": "c137 authorization=ApiKey id = user:CANARY_A, nonce=CANARY_B",
+      "forbidden": ["CANARY_A", "CANARY_B"],
+      "must_contain": ["c137"]
+    },
+    {
+      "name": "auth_apikey_right_spaced_eq_value",
+      "input": "c138 authorization=ApiKey id= a=CANARY_B",
+      "forbidden": ["CANARY_B"],
+      "must_contain": ["c138"]
+    },
+    {
+      "name": "auth_apikey_leading_dot_opaque_and_nonce",
+      "input": "c139 authorization=ApiKey id=.opaque, nonce=CANARY_B",
+      "forbidden": ["CANARY_B"],
+      "must_contain": ["c139"]
+    },
+    {
+      "name": "prefixed_proxy_authorization_custom_scheme",
+      "input": "c140 --proxyAuthorization=CustomScheme CANARY_C _proxyauthorization=CustomScheme CANARY_D",
+      "forbidden": ["CANARY_C", "CANARY_D"],
+      "must_contain": ["c140"]
+    },
+    {
+      "name": "cli_space_separated_api_key",
+      "input": "c141 Acme --api-key CANARY_CLI",
+      "forbidden": ["CANARY_CLI"],
+      "must_contain": ["c141", "Acme"]
+    },
+    {
+      "name": "cli_space_separated_quoted_token_preserves_flag",
+      "input": "c142 --token \"CANARY_CLI_Q\" --verbose",
+      "forbidden": ["CANARY_CLI_Q"],
+      "must_contain": ["c142", "--verbose"]
+    },
+    {
+      "name": "cli_space_separated_single_quoted_password",
+      "input": "c143 --password 'CANARY_PASS_SQ' --quiet",
+      "forbidden": ["CANARY_PASS_SQ"],
+      "must_contain": ["c143", "--quiet"]
+    },
+    {
+      "name": "yaml_seq_plain_newline_preserves_sibling_mapping_key",
+      "input": "- password: CANARY_YAML_PLAIN\n  host: prod-box-c144",
+      "forbidden": ["CANARY_YAML_PLAIN"],
+      "must_contain": ["host: prod-box-c144"]
+    },
+    {
+      "name": "auth_apikey_seven_char_account_eq_value",
+      "input": "c145 authorization=ApiKey account= a=CANARY_B",
+      "forbidden": ["CANARY_B"],
+      "must_contain": ["c145"]
+    },
+    {
+      "name": "auth_apikey_account_colon_and_nonce",
+      "input": "c146 authorization=ApiKey account= user:CANARY_A, nonce=CANARY_B",
+      "forbidden": ["CANARY_A", "CANARY_B"],
+      "must_contain": ["c146"]
+    },
+    {
+      "name": "auth_apikey_empty_param_secret_then_comma_nonce",
+      "input": "c147 authorization=ApiKey id= password=\"CANARY_A\", nonce=CANARY_B",
+      "forbidden": ["CANARY_A", "CANARY_B"],
+      "must_contain": ["c147"]
+    },
+    {
+      "name": "cli_auth_opaque_preserves_and_redacts_next_token_flag",
+      "input": "c148 --authorization opaque --token CANARY_NEXT --verbose",
+      "forbidden": ["CANARY_NEXT"],
+      "must_contain": ["c148", "--verbose"]
+    },
+    {
+      "name": "cli_password_embedded_comma_value",
+      "input": "c149 --password x,CANARY_TAIL -v",
+      "forbidden": ["CANARY_TAIL"],
+      "must_contain": ["c149", "-v"]
+    },
+    {
+      "name": "cli_password_leading_comma_and_escaped_space_quotes",
+      "input": "c150 --password ,CANARY_LEAD --secret a\\ b\"CANARY_Q\" -v",
+      "forbidden": ["CANARY_LEAD", "CANARY_Q"],
+      "must_contain": ["c150", "-v"]
+    },
+    {
+      "name": "cli_token_bearer_scheme_preserves_verbose",
+      "input": "c151 cmd --token Bearer CANARY_BEARER --verbose",
+      "forbidden": ["CANARY_BEARER"],
+      "must_contain": ["c151", "--verbose"]
+    },
+    {
+      "name": "cli_secret_basic_and_apikey_schemes",
+      "input": "c152 cmd --secret Basic CANARY_BASIC --api-key ApiKey CANARY_APIK --verbose",
+      "forbidden": ["CANARY_BASIC", "CANARY_APIK"],
+      "must_contain": ["c152", "--verbose"]
+    },
+    {
+      "name": "cli_credentials_json_array_value",
+      "input": "c153 cmd --credentials [\"CANARY_ARR_1\",\"CANARY_ARR_2\"] --verbose",
+      "forbidden": ["CANARY_ARR_1", "CANARY_ARR_2"],
+      "must_contain": ["c153", "--verbose"]
+    },
+    {
+      "name": "cli_secret_json_object_value",
+      "input": "c154 cmd --secret {\"nested\":\"CANARY_OBJ_1\"} --verbose",
+      "forbidden": ["CANARY_OBJ_1"],
+      "must_contain": ["c154", "--verbose"]
+    },
+    {
+      "name": "auth_apikey_camelcase_11char_param_not_b64",
+      "input": "c155 authorization=ApiKey accessKeyId= a=CANARY_B",
+      "forbidden": ["CANARY_B"],
+      "must_contain": ["c155"]
+    },
+    {
+      "name": "auth_apikey_spaced_subassign_comma_nonce_eq",
+      "input": "c156 authorization=ApiKey id= password = \"CANARY_A\", nonce=CANARY_B",
+      "forbidden": ["CANARY_A", "CANARY_B"],
+      "must_contain": ["c156"]
+    },
+    {
+      "name": "auth_apikey_spaced_subassign_comma_nonce_colon",
+      "input": "c157 authorization=ApiKey id= password: CANARY_A, nonce=CANARY_B",
+      "forbidden": ["CANARY_A", "CANARY_B"],
+      "must_contain": ["c157"]
+    },
+    {
+      "name": "cli_eq_password_leading_comma",
+      "input": "c158 --password=,CANARY_LEAD -v",
+      "forbidden": ["CANARY_LEAD"],
+      "must_contain": ["c158", "-v"]
+    },
+    {
+      "name": "cli_eq_password_embedded_comma",
+      "input": "c159 --password=x,CANARY_TAIL -v",
+      "forbidden": ["CANARY_TAIL"],
+      "must_contain": ["c159", "-v"]
+    },
+    {
+      "name": "cli_balanced_container_attached_suffix",
+      "input": "c160 --password [abc]CANARY_TAIL --token=[xyz]CANARY_EQ_TAIL -v",
+      "forbidden": ["CANARY_TAIL", "CANARY_EQ_TAIL"],
+      "must_contain": ["c160", "-v"]
+    },
+    {
+      "name": "cli_auth_scheme_attached_quote_and_escaped_ws",
+      "input": "c161 --api-key ApiKey prefix\"CANARY_Q\" --token Bearer a\\ b\"CANARY_BQ\" -v",
+      "forbidden": ["CANARY_Q", "CANARY_BQ"],
+      "must_contain": ["c161", "-v"]
+    },
+    {
+      "name": "cli_auth_scheme_embedded_and_leading_comma",
+      "input": "c162 cmd --token Bearer x,CANARY_TAIL --secret Basic ,CANARY_LEAD -v",
+      "forbidden": ["CANARY_TAIL", "CANARY_LEAD"],
+      "must_contain": ["c162", "-v"]
+    },
+    {
+      "name": "cli_escaped_quote_attached_suffix_in_json",
+      "input": "{\"msg\":\"c163 cmd --password \\\"CANARY_1\\\"CANARY_2 --verbose\"}",
+      "forbidden": ["CANARY_1", "CANARY_2"],
+      "must_contain": ["c163", "--verbose"]
+    },
+    {
+      "name": "cli_parameterized_digest_preserves_trailing_flag",
+      "input": "c164 --authorization Digest id=abc, nonce=CANARY_B --verbose",
+      "forbidden": ["CANARY_B"],
+      "must_contain": ["c164", "--verbose"]
+    }
+  ]
+}

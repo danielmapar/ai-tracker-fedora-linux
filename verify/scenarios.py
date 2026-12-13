@@ -7,6 +7,20 @@ H, D = 3600, 86400
 def base():
     s = copy.deepcopy(sample)
     s["generated_at"] = now
+    s["claude"]["account"]["observation"] = "verified"
+    s["codex"]["account"]["observation"] = "verified"
+    s["gemini"]["account"]["observation"] = "verified"
+    s["claude"]["workers"]["server"]["observation"] = "verified"
+    s["claude"]["workers"]["server"]["connectivity_observation"] = "verified"
+    s["claude"]["workers"]["server"]["occupancy_observation"] = "verified"
+    s["claude"]["workers"]["server"]["capacity_verified"] = True
+    s["claude"]["workers"]["sessions"]["observation"] = "verified"
+    s["codex"]["workers"]["service"]["observation"] = "verified"
+    s["codex"]["workers"]["service"]["relay"]["observation"] = "verified"
+    s["codex"]["workers"]["watchdog"]["observation"] = "verified"
+    s["codex"]["workers"]["ssh"]["observation"] = "verified"
+    s["gemini"]["workers"]["daemon"]["observation"] = "verified"
+    s["gemini"]["workers"]["sessions"]["observation"] = "verified"
     s["claude"]["usage"]["windows"] = [{"label": "Weekly", "pct": 24.0, "resets_at": now + 3*D + 22*H}]
     s["codex"]["usage"]["windows"] = [{"label": "Weekly", "pct": 11.0, "resets_at": now + 3*D + 5*H}]
     s["codex"]["workers"]["watchdog"]["last_run"] = now - 17*60
@@ -35,7 +49,9 @@ s["claude"]["usage"]["windows"] = [
     {"label": "Weekly · Opus", "pct": 31.0, "resets_at": now + 2*D + 4*H}]
 s["claude"]["usage"]["extra_usage"] = {"pct": 45.0, "used": 2250, "limit": 5000, "currency": "USD"}
 s["claude"]["workers"]["server"]["state"] = "Reconnecting"
-s["claude"]["workers"]["sessions"] = {"connected": 2, "not_connected": ["api-refactor"], "total": 3}
+s["claude"]["workers"]["server"]["capacity_verified"] = False
+s["claude"]["workers"]["server"]["occupancy_observation"] = "unverified"
+s["claude"]["workers"]["sessions"] = {"connected": 2, "not_connected": ["api-refactor"], "total": 3, "observation": "verified"}
 s["claude"]["workers"]["auto_connect"] = False
 s["codex"]["usage"]["windows"] = [
     {"label": "5-hour", "pct": 100.0, "resets_at": now + 38*60},
@@ -50,33 +66,35 @@ s["gemini"]["usage"]["windows"] = [
     {"label": "5-hour · Gemini", "pct": 94.0, "resets_at": now + 1*H + 45*60},
     {"label": "5-hour · Claude & GPT", "pct": 72.0, "resets_at": now + 2*H + 10*60}]
 s["gemini"]["workers"]["daemon"]["state"] = "Reconnecting"
-s["gemini"]["workers"]["sessions"] = {"connected": 1, "total": 3}
+s["gemini"]["workers"]["sessions"] = {"connected": 1, "total": 3, "observation": "verified"}
 sc["heavy"] = s
 
 s = base()  # logged out everywhere
-s["claude"]["account"] = {"logged_in": False}
+s["claude"]["account"] = {"logged_in": False, "observation": "verified"}
 s["claude"]["usage"] = {"error": "Not signed in to Claude Code"}
 s["claude"]["tokens"]["today_total"] = 0; s["claude"]["tokens"]["today_output"] = 0; s["claude"]["tokens"]["today_uncached_input"] = 0
-s["claude"]["workers"]["server"] = {"service_active": False, "state": None, "capacity": None, "link": None, "sessions": []}
-s["claude"]["workers"]["sessions"] = {"connected": 0, "not_connected": [], "total": 0}
-s["codex"]["account"] = {"logged_in": False}
+s["claude"]["workers"]["server"] = {"service_active": False, "state": None, "capacity": None, "link": None, "sessions": [], "observation": "verified"}
+s["claude"]["workers"]["sessions"] = {"connected": 0, "not_connected": [], "total": 0, "observation": "verified"}
+s["codex"]["account"] = {"logged_in": False, "observation": "verified"}
 s["codex"]["usage"] = {"error": "Codex is not reachable"}
 s["codex"]["tokens"] = None
-s["codex"]["workers"]["service"] = {"running": False, "relay": {"status": "service not running"}}
-s["gemini"]["account"] = {"logged_in": False}
+s["codex"]["workers"]["service"] = {"running": False, "observation": "verified", "relay": {"status": "service not running", "observation": "verified"}}
+s["gemini"]["account"] = {"logged_in": False, "observation": "verified"}
 s["gemini"]["usage"] = {"error": "Not signed in to Gemini (Antigravity)"}
 s["gemini"]["tokens"]["today_total"] = 0; s["gemini"]["tokens"]["today_output"] = 0; s["gemini"]["tokens"]["today_uncached_input"] = 0
-s["gemini"]["workers"]["daemon"] = {"service_active": False, "state": None, "instance_name": None, "link": None}
-s["gemini"]["workers"]["sessions"] = {"connected": 0, "total": 0}
+s["gemini"]["workers"]["daemon"] = {"service_active": False, "state": None, "instance_name": None, "link": None, "observation": "verified"}
+s["gemini"]["workers"]["sessions"] = {"connected": 0, "total": 0, "observation": "verified"}
 sc["loggedout"] = s
 
 s = base()  # API error + empty windows + service down
-s["claude"]["usage"] = {"error": "claude.ai is rate-limiting usage checks. Try Refresh again in a minute.", "stale": {"windows": [{"label": "Weekly", "pct": 25.0, "resets_at": now + 3*D + 21*H}], "extra_usage": None, "fetched_at": now - 7*60}}
+s["claude"]["usage"] = {"error": "claude.ai is rate-limiting usage checks. Try Refresh again in a minute.", "stale": {"account_email": "user@example.com", "windows": [{"label": "Weekly", "pct": 25.0, "resets_at": now + 3*D + 21*H}], "extra_usage": None, "fetched_at": now - 7*60}}
 s["claude"]["workers"]["server"]["service_active"] = False
+s["claude"]["workers"]["server"]["state"] = None
 s["codex"]["usage"]["windows"] = []
 s["codex"]["usage"]["credits"] = "unlimited"
-s["gemini"]["usage"] = {"error": "Google is rate-limiting quota checks. Try Refresh again in a minute.", "stale": {"plan": "ultra", "credits": 500, "windows": [{"label": "5-hour · Gemini", "pct": 18.0, "resets_at": now + 3*H + 10*60}], "fetched_at": now - 9*60}}
+s["gemini"]["usage"] = {"error": "Google is rate-limiting quota checks. Try Refresh again in a minute.", "stale": {"account_email": "user@example.com", "plan": "ultra", "credits": 500, "windows": [{"label": "5-hour · Gemini", "pct": 18.0, "resets_at": now + 3*H + 10*60}], "fetched_at": now - 9*60}}
 s["gemini"]["workers"]["daemon"]["service_active"] = False
+s["gemini"]["workers"]["daemon"]["state"] = None
 sc["apierror"] = s
 
 s = base()  # many windows (layout stress)
@@ -199,9 +217,9 @@ fixed["codex"]["workers"]["watchdog"]["last_message"] = "background service is b
 # Codex slow or unreachable: limits and token totals fall back to the last good values
 cs = copy.deepcopy(sc["two"])
 cs["codex"]["usage"] = {"error": "Could not read limits: timeout",
-                        "stale": {**sc["two"]["codex"]["usage"], "fetched_at": now - 25*60}}
+                        "stale": {**sc["two"]["codex"]["usage"], "account_email": "user@example.com", "fetched_at": now - 25*60}}
 cs["codex"]["tokens"] = {"error": "Codex token totals did not load: timeout",
-                         "stale": {**sc["two"]["codex"]["tokens"], "fetched_at": now - 25*60}}
+                         "stale": {**sc["two"]["codex"]["tokens"], "account_email": "user@example.com", "fetched_at": now - 25*60}}
 (out / "codexstale.json").write_text(json.dumps(cs))
 
 # Ultra (the renamed Max 20x): the login says "max" and the collector reports "ultra"; no 5-hour
@@ -216,7 +234,7 @@ ul["claude"]["usage"]["windows"] = [
 # Codex Desktop holds the relay under the background service's identity: the service is refused
 # (relay "errored") but the phone reaches this computer through the desktop app
 cd = copy.deepcopy(sc["two"])
-cd["codex"]["workers"]["service"]["relay"] = {"name": "my-laptop", "status": "errored"}
+cd["codex"]["workers"]["service"]["relay"] = {"name": "my-laptop", "status": "errored", "observation": "verified"}
 cd["codex"]["workers"]["watchdog"]["relay_held_by"] = "Codex Desktop"
 cd["codex"]["workers"]["watchdog"]["last_message"] = "phone link held by Codex Desktop on this computer; not restarting"
 (out / "codexdesktop.json").write_text(json.dumps(cd))
@@ -224,7 +242,10 @@ cd["codex"]["workers"]["watchdog"]["last_message"] = "phone link held by Codex D
 # ---------- shared Rex terminal server dock ----------
 def with_rex(base_sc, rex_obj):
     s = copy.deepcopy(sc[base_sc])
-    s["rex"] = rex_obj
+    obj = copy.deepcopy(rex_obj)
+    if "observation" not in obj:
+        obj["observation"] = "unavailable" if obj.get("state") == "unreadable" else "verified"
+    s["rex"] = obj
     return s
 
 rex_running = with_rex("two", {

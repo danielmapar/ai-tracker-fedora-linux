@@ -16,10 +16,16 @@ const sleep = ms => new Promise(r => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms,
 const write = (p, s) => GLib.file_set_contents(p, s);
 const setScenario = (name, delay = 0.25) => { write(`${SC}/current`, name); write(`${SC}/delay`, `${delay}`); };
 
+const SHOT_FAILS = [];
+
 async function shotActor(name, actor, pad = 12) {
     const [x, y] = actor.get_transformed_position();
     const [w, h] = actor.get_transformed_size();
-    if (!(w >= 2 && h >= 2)) { log('skip-empty', name, w, h); return; }
+    if (!(w >= 2 && h >= 2)) {
+        log('FAIL-empty-shot', name, w, h);
+        SHOT_FAILS.push(`empty screenshot geometry for ${name}: ${w}x${h}`);
+        return;
+    }
     const sx = Math.max(0, Math.floor(x) - pad), sy = Math.max(0, Math.floor(y) - pad);
     const sw = Math.ceil(w) + 2 * pad, sh = Math.ceil(h) + 2 * pad;
     const file = Gio.File.new_for_path(`${OUT}/${name}.png`);
@@ -95,7 +101,16 @@ export default class HarnessExtension extends Extension {
         check(runs() === 0, 'no collector run before the first open');
         // 1. first open: the saved snapshot instantly (dimmed), then the stream patches it
         setScenario('stream');
-        open(); await sleep(30); await shotActor('01-open-instant', menu());
+        open();
+        // Wait for 2 real compositor paints so 01-open-instant.png captures the rendered dimmed menu.
+        for (let f = 0; f < 2; f++) {
+            await new Promise(r => {
+                const id = global.stage.connect('after-paint', () => { global.stage.disconnect(id); r(); });
+                global.stage.queue_redraw();
+            });
+        }
+        await sleep(30);
+        await shotActor('01-open-instant', menu());
         await sleep(400); await shotActor('02-stream-frame1-claude', menu());
         check(ind._pending.has('claude.usage') && ind._pending.has('codex.tokens'), 'first frame marks usage/tokens as loading');
         await sleep(1200); await shotActor('03-stream-frame2-claude', menu());
@@ -157,6 +172,7 @@ export default class HarnessExtension extends Extension {
         tab('codex'); await sleep(900); await shotActor('21-fixes-codex', menu());
         write(`${SC}/action-fail`, '1');
         b = findButton(menu(), /Fix now/);
+        b?.emit('clicked', 1); await sleep(150);
         b?.emit('clicked', 1); await sleep(900); await shotActor('22-fix-failed', menu());
         check(/failed/.test(ind._status.text) && ind._actionErr?.text.includes('simulated'), 'a failed fix shows in the footer and under its button');
         GLib.unlink(`${SC}/action-fail`);
@@ -241,6 +257,8 @@ export default class HarnessExtension extends Extension {
         // 8. destroy while a stream is in flight
         setScenario('stream'); open(); await sleep(300); ind.destroy(); await sleep(1500);
         log('destroy-in-flight ok');
+        for (const msg of SHOT_FAILS)
+            check(false, msg);
         write(`${OUT}/checks.txt`, checks.join('\n') + '\n');
         write(`${OUT}/DONE`, checks.some(c => c.startsWith('FAIL')) ? 'checks failed' : 'ok');
         log('done');

@@ -14,6 +14,8 @@ V=$(cd "$(dirname "$0")" && pwd)
 UI=$(dirname "$V")/extension/ai-tracker@danielmapar   # the extension source
 FONT=${1:-14}
 OUT=${AU_OUT_DIR:-$V/out}
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
 BOX=$(mktemp -d "${TMPDIR:-/tmp}/au-ui-verify.XXXXXX")
 RUN=/run/user/$(id -u)/au-$$          # short: Wayland socket paths must be < 108 bytes
 EXT=$BOX/home/.local/share/gnome-shell/extensions/agent-usage-test@local
@@ -36,15 +38,21 @@ trap cleanup EXIT
 mkdir -p "$OUT" "$EXT" "$BOX/home/.local/bin" "$BOX/home/scenarios" "$BOX/home/.config/glib-2.0/settings" "$RUN"
 chmod 700 "$RUN"; rm -f "$OUT"/*.png "$OUT/DONE"
 cp "$UI/ui.js" "$UI/stylesheet.css" "$EXT/"
+cp -r "$UI/lib" "$EXT/"
 cp "${AU_HARNESS:-$V/harness-extension.js}" "$EXT/extension.js"
 printf '{"uuid":"agent-usage-test@local","name":"AU harness","description":"test","shell-version":["50","51"]}' > "$EXT/metadata.json"
 install -m 755 "$V/fake-collector.sh" "$BOX/home/.local/bin/agent-usage"
 install -m 755 "$(dirname "$V")/app/ai-tracker" "$BOX/home/.local/bin/ai-tracker"   # the real app script
+install -m 755 "$(dirname "$V")/remote-workers/codex-remote-stop-stray" "$BOX/home/.local/bin/codex-remote-stop-stray"
 mkdir -p "$BOX/home/fakebin" && install -m 755 "$V"/fakebin/* "$BOX/home/fakebin/"
 python3 -I "$V/scenarios.py" "$V/sample.json" "$BOX/home/scenarios" >/dev/null
+cp "$V/redaction-corpus.json" "$BOX/home/scenarios/redaction-corpus.json"
 [ -n "${AU_EXTRA_SCENARIOS:-}" ] && [ -d "$AU_EXTRA_SCENARIOS" ] && { cp "$AU_EXTRA_SCENARIOS"/* "$BOX/home/scenarios/" 2>/dev/null || true; }
 # a saved snapshot from an earlier login (heavy: the badge must show before any fetch)
-mkdir -p "$BOX/home/.cache/agent-usage" && cp "$BOX/home/scenarios/${AU_SNAPSHOT:-snapshot-heavy}.json" "$BOX/home/.cache/agent-usage/last-snapshot.json"
+mkdir -p "$BOX/home/.cache/agent-usage"
+chmod 700 "$BOX/home/.cache/agent-usage"
+cp "$BOX/home/scenarios/${AU_SNAPSHOT:-snapshot-heavy}.json" "$BOX/home/.cache/agent-usage/last-snapshot.json"
+chmod 600 "$BOX/home/.cache/agent-usage/last-snapshot.json"
 ICONS=${AU_ICONS:-$UI/icons}   # real icons for the second half
 mkdir -p "$BOX/home/icons-src"; cp "$ICONS"/*.svg "$BOX/home/icons-src/" 2>/dev/null || true
 cat > "$BOX/home/.config/glib-2.0/settings/keyfile" <<KEY
@@ -73,5 +81,14 @@ kill -TERM -$PID 2>/dev/null || true; sleep 2; kill -KILL -$PID 2>/dev/null || t
 echo "result: $(cat "$OUT/DONE" 2>/dev/null || echo 'no DONE marker')  ($i s)"
 echo "collector runs: $(grep -c start "$B/scenarios/runs.log" 2>/dev/null || echo 0)  refresh triggers: $(grep -c 'AUHARNESS refresh' "$OUT/shell.log")"
 echo "fix commands run (fake):"; sed "s/^/  /" "$B/scenarios/actions.log" 2>/dev/null || echo "  none"
-echo "JS errors/criticals:"; grep -E 'JS ERROR|JS WARNING|CRITICAL' "$OUT/shell.log" | grep -v 'NM.Object' || echo "  none"
-ls "$OUT"/*.png | wc -l | xargs echo "screenshots:"
+echo "Shell errors/warnings:"
+warn_lines=$(grep -E 'JS ERROR|JS WARNING|CRITICAL|St-WARNING' "$OUT/shell.log" | grep -v 'NM.Object' || true)
+if [ -n "$warn_lines" ]; then
+    printf '%s\n' "$warn_lines"
+else
+    echo "  none"
+fi
+ls "$OUT"/*.png 2>/dev/null | wc -l | xargs echo "screenshots:"
+[ -n "$warn_lines" ] && exit 1
+[ "$(cat "$OUT/DONE" 2>/dev/null || true)" = "ok" ] || exit 1
+exit 0

@@ -2,55 +2,793 @@
 # Keep the Codex background service running and connected to the ChatGPT relay, so your phone
 # can reach this computer.
 # Run every minute by codex-remote-control.timer.
-#   - If the managed service is not running (e.g. it crashed), start it with remote control on.
-#   - If an SSH client (e.g. the Codex desktop app's SSH connection, which runs
-#     `codex app-server proxy`) started its own unmanaged server, which blocks the managed one,
-#     replace it.
-#   - If the service runs but stays disconnected from the relay for 3 checks, restart it.
-#   - Unless the relay refuses it because another Codex app on this computer already holds the
-#     link (e.g. Codex Desktop enables remote control under the same server identity, and the relay
-#     takes one connection per server): your phone reaches this computer through that app, and a
-#     restart cannot help, so it only notes the holder in $HELD for the widget.
-# Anything that launches the service runs in its own systemd scope: this watchdog is a short-lived
-# unit, and systemd would otherwise kill the service together with it when the check finishes.
+#   - Modes:
+#       (default)      Check relay; start if stopped; replace ONLY verified conflicting stray
+#                      app-servers holding the control socket; restart after 3 consecutive misses.
+#       --check-only   Strictly read-only check; never invokes start/restart, never kills processes,
+#                      and never writes or deletes state files.
+#       --start-only   Start stopped service if no conflicting stray owns the socket; never kills
+#                      or restarts running processes.
+#       --stop-stray   Revalidate and stop ONLY confirmed unmanaged Codex app-servers bound to
+#                      $CONTROL_SOCK; never restarts the managed daemon or modifies state files.
+#       --repair       Same verified repair path as default (explicitly requested).
+#   - Anything that launches the service runs in its own systemd scope: this watchdog is a
+#     short-lived unit, and systemd would otherwise kill the service together with it.
 set -u
+umask 077
+
+MODE="default"
+case "${1:-}" in
+    "" | --repair) MODE="default" ;;
+    --check-only) MODE="check-only" ;;
+    --start-only) MODE="start-only" ;;
+    --stop-stray) MODE="stop-stray" ;;
+    *)
+        echo "usage: codex-remote-control-watchdog [--check-only|--start-only|--stop-stray|--repair]" >&2
+        exit 2
+        ;;
+esac
+
 CODEX="$HOME/.local/bin/codex"
 MANAGED="$HOME/.codex/packages/app-server-daemon/"
+CONTROL_SOCK="$HOME/.codex/app-server-control/app-server-control.sock"
 # Private per-user runtime dir only (never a shared /tmp): the file holds a counter.
 STATE="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set; run this from the systemd user timer}/codex-remote-control-watchdog.misses"
 # Which other Codex app holds the relay link; rewritten every check while that lasts.
 HELD="$XDG_RUNTIME_DIR/codex-remote-control-watchdog.held"
-ME=$(id -u)
 
-detached() { systemd-run --user --scope --quiet --collect -- "$@"; }
+held_tmp=""
+LOCK_HELPER_PID=""
+LOCK_HELD=0
+
+release_repair_lock() {
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        exec 9>&-
+        LOCK_HELD=0
+    fi
+    if [ -n "$LOCK_HELPER_PID" ]; then
+        wait "$LOCK_HELPER_PID" 2>/dev/null || true
+        LOCK_HELPER_PID=""
+    fi
+}
+
+cleanup() {
+    if [ -n "$held_tmp" ]; then
+        rm -f -- "$held_tmp"
+    fi
+    release_repair_lock
+}
+trap cleanup EXIT
+
+# Coordinate mutating repair/start/restart operations with `codex-remote-stop-stray` using the
+# exact same private 0600 O_NOFOLLOW flock lockfile (R5-06, R6-02).
+# Pass the lock-holder script via `-c` (NOT `- <<EOF`) so stdin stays attached to the coproc write
+# pipe and `sys.stdin.read()` holds `flock` for the ENTIRE repair until `release_repair_lock()`.
+acquire_repair_lock() {
+    local wait_ms="${WATCHDOG_LOCK_WAIT_MS:-15000}"
+    local status="" rfd="" wfd=""
+    local lock_py
+    read -r -d '' lock_py <<'PYEOF' || true
+import fcntl, os, stat, sys, time
+
+sock_raw = sys.argv[1]
+try:
+    wait_ms = max(0, min(60_000, int(sys.argv[2])))
+except ValueError:
+    wait_ms = 15_000
+uid = os.getuid()
+rt = os.environ.get("XDG_RUNTIME_DIR", "")
+lock_path = None
+if rt and os.path.isabs(rt):
+    try:
+        st = os.lstat(rt)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o022) == 0:
+            lock_path = os.path.join(rt, "codex-remote-stop-stray.lock")
+    except OSError:
+        pass
+if lock_path is None:
+    parent = os.path.dirname(sock_raw)
+    if not parent or not os.path.isdir(parent):
+        print("ERR:no safe lock directory", flush=True)
+        sys.exit(1)
+    lock_path = sock_raw + ".stop.lock"
+
+flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+try:
+    fd = os.open(lock_path, flags, 0o600)
+except OSError as exc:
+    print(f"ERR:{exc}", flush=True)
+    sys.exit(1)
+
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid or (fst.st_mode & 0o022) != 0:
+        print("ERR:unsafe lock file metadata", flush=True)
+        sys.exit(1)
+    deadline = time.monotonic() + (wait_ms / 1000.0)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                print("BUSY", flush=True)
+                sys.exit(75)
+            time.sleep(0.05)
+    print("OK", flush=True)
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+finally:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    except OSError:
+        pass
+PYEOF
+    coproc REPAIR_LOCK_PROC {
+        python3 -I -c "$lock_py" "$CONTROL_SOCK" "$wait_ms"
+    }
+    LOCK_HELPER_PID=$REPAIR_LOCK_PROC_PID
+    rfd="${REPAIR_LOCK_PROC[0]}"
+    wfd="${REPAIR_LOCK_PROC[1]}"
+    exec 9>&"$wfd"
+    LOCK_HELD=1
+    IFS= read -r status <&"$rfd" || status=""
+    exec {rfd}<&- {wfd}>&-
+    case "$status" in
+        OK)
+            return 0
+            ;;
+        BUSY)
+            release_repair_lock
+            echo "codex-remote-control-watchdog: repair lock busy; deferring" >&2
+            exit 75
+            ;;
+        *)
+            release_repair_lock
+            echo "codex-remote-control-watchdog: failed to acquire repair lock (${status:-unknown})" >&2
+            exit 1
+            ;;
+    esac
+}
+
+detached() { systemd-run --user --scope --quiet --collect -- "$@" 9>&-; }
 
 # Prints the managed service's pid; fails when it is not running.
+# Inspects /proc directly (UID, real exe under $MANAGED, exact NUL-delimited argv tokens).
 managed_pid() {
-    for p in $(pgrep -u "$ME" -f 'app-server --remote-control'); do
-        exe=$(readlink -f "/proc/$p/exe" 2>/dev/null) || continue
-        exe=${exe% (deleted)}
-        case "$exe" in "$MANAGED"*) echo "$p"; return 0 ;; esac
-    done
-    return 1
+    python3 -I - "$MANAGED" <<'PYEOF' 2>/dev/null
+import os, sys
+
+managed_raw = os.path.normpath(sys.argv[1]) + os.sep
+managed_real = os.path.normpath(os.path.realpath(sys.argv[1])) + os.sep
+uid = os.getuid()
+
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != uid:
+            continue
+        exe = os.readlink(f"/proc/{pid}/exe")
+        if exe.endswith(" (deleted)"):
+            exe = exe[:-10]
+        exe_norm = os.path.normpath(exe)
+        if not (exe_norm.startswith(managed_raw) or exe_norm.startswith(managed_real)):
+            continue
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode("utf-8", "surrogateescape") for a in f.read().split(b"\0") if a]
+        if len(args) < 3:
+            continue
+        sub = args[1:]
+        if "app-server" in sub and "--remote-control" in sub and "daemon" not in sub and "proxy" not in sub:
+            print(pid)
+            sys.exit(0)
+    except OSError:
+        continue
+sys.exit(1)
+PYEOF
 }
 managed_running() { managed_pid >/dev/null; }
 
-# Unmanaged app-servers: only your own processes, and only real Codex binaries (an executable
-# named `codex`), so a grep, strace, editor or shell that mentions the same words is never touched.
+# Verified blocking stray app-servers with three-state verification (R2-03, R14-08):
+# prints "<pid>:<starttime>" ONLY for verified same-UID unmanaged `codex app-server` processes
+# owning `$CONTROL_SOCK`, and exits non-zero (aborting start/bootstrap!) whenever `/proc/net/unix`,
+# `/proc`, or any candidate process's `cmdline`, `exe`, `fd`, or `stat` returns EACCES/indeterminate!
 stray_servers() {
-    for p in $(pgrep -u "$ME" -f 'app-server --listen unix://'); do
-        exe=$(readlink -f "/proc/$p/exe" 2>/dev/null) || continue
-        exe=${exe% (deleted)}
-        case "$exe" in
-            "$MANAGED"*) ;;
-            */codex) echo "$p" ;;
-        esac
-    done
+    python3 -I - "$MANAGED" "$CONTROL_SOCK" <<'PYEOF'
+import errno, os, sys
+
+
+def norm_variants(p):
+    out = {os.path.normpath(p)}
+    try:
+        out.add(os.path.normpath(os.path.realpath(p)))
+    except OSError:
+        pass
+    return out
+
+
+def listen_unix_target(sub_args):
+    i = 0
+    while i < len(sub_args):
+        a = sub_args[i]
+        if a == "--listen" and i + 1 < len(sub_args):
+            val = sub_args[i + 1]
+            if val.startswith("unix://"):
+                return val[7:]
+            i += 2
+            continue
+        if a.startswith("--listen=unix://"):
+            return a[len("--listen=unix://"):]
+        i += 1
+    return None
+
+
+def discover_target_inodes(target_paths, open_fn=open):
+    """Read `/proc/net/unix` returning ('ok', set) or ('indeterminate', reason) (R14-08)."""
+    target_inodes = set()
+    try:
+        with open_fn("/proc/net/unix", "r", encoding="utf-8", errors="replace") as f:
+            next(f, None)
+            for line in f:
+                parts = line.strip().split(None, 7)
+                if len(parts) < 8:
+                    continue
+                ino, path = parts[6], parts[7]
+                if not path.startswith("/"):
+                    continue
+                if norm_variants(path) & target_paths:
+                    target_inodes.add(f"socket:[{ino}]")
+    except OSError as exc:
+        return ("indeterminate", f"/proc/net/unix unreadable: {exc.strerror or exc}")
+    return ("ok", target_inodes)
+
+
+def proc_stat_discover(pid, open_fn=open):
+    """Return ('ok', starttime), ('absent', None), or ('indeterminate', reason)."""
+    try:
+        with open_fn(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"stat unreadable: {exc.strerror or exc}")
+    rp = data.rfind(")")
+    if rp == -1:
+        return ("indeterminate", "malformed /proc stat")
+    fields = data[rp + 2:].split()
+    if len(fields) <= 19 or not fields[19].isdigit():
+        return ("indeterminate", "malformed /proc stat")
+    if fields[0] == "Z":
+        return ("absent", None)
+    return ("ok", fields[19])
+
+
+def owns_target_socket_discover(pid, target_inodes, listdir_fn=os.listdir, readlink_fn=os.readlink):
+    """Return 'owned', 'clear', or 'indeterminate' (R14-08: propagates EACCES)."""
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        entries = listdir_fn(fd_dir)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return "clear"
+        return "indeterminate"
+    had_indeterminate = False
+    for name in entries:
+        try:
+            if readlink_fn(os.path.join(fd_dir, name)) in target_inodes:
+                return "owned"
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            had_indeterminate = True
+    return "indeterminate" if had_indeterminate else "clear"
+
+
+def verify_stray_candidate(
+    pid,
+    uid,
+    managed_raw,
+    managed_real,
+    target_paths,
+    target_inodes,
+    stat_fn=os.stat,
+    open_fn=open,
+    readlink_fn=os.readlink,
+    listdir_fn=os.listdir,
+):
+    """Three-state initial discovery check (R14-08): ('verified', '<pid>:<st>'), ('absent', None),
+    or ('indeterminate', reason). Checks cmdline before exe/fd so unrelated non-dumpable desktop
+    daemons (e.g. ssh-agent) stay ('absent', None) while candidate EACCES fails closed!"""
+    try:
+        if stat_fn(f"/proc/{pid}").st_uid != uid:
+            return ("absent", None)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"stat unreadable: {exc.strerror or exc}")
+    try:
+        with open_fn(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode("utf-8", "surrogateescape") for a in f.read().split(b"\0") if a]
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"cmdline unreadable: {exc.strerror or exc}")
+    if len(args) < 3 or args[1] != "app-server":
+        return ("absent", None)
+    sub = args[2:]
+    if "daemon" in sub or "proxy" in sub:
+        return ("absent", None)
+    sock_arg = listen_unix_target(sub)
+    if not sock_arg or not (norm_variants(sock_arg) & target_paths):
+        return ("absent", None)
+    try:
+        exe = readlink_fn(f"/proc/{pid}/exe")
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"exe unreadable: {exc.strerror or exc}")
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    exe_norm = os.path.normpath(exe)
+    if exe_norm.startswith(managed_raw) or exe_norm.startswith(managed_real):
+        return ("absent", None)
+    if os.path.basename(exe_norm) != "codex":
+        return ("absent", None)
+    fd_st = owns_target_socket_discover(pid, target_inodes, listdir_fn=listdir_fn, readlink_fn=readlink_fn)
+    if fd_st == "indeterminate":
+        return ("indeterminate", "fd ownership unreadable")
+    if fd_st != "owned":
+        return ("absent", None)
+    st_kind, st_val = proc_stat_discover(pid, open_fn=open_fn)
+    if st_kind == "indeterminate":
+        return ("indeterminate", st_val or "proc stat unreadable")
+    if st_kind == "ok" and st_val:
+        return ("verified", f"{pid}:{st_val}")
+    return ("absent", None)
+
+
+def discover_strays(
+    uid,
+    managed_raw,
+    managed_real,
+    target_paths,
+    open_fn=open,
+    listdir_fn=os.listdir,
+    stat_fn=os.stat,
+    readlink_fn=os.readlink,
+):
+    in_st, in_val = discover_target_inodes(target_paths, open_fn=open_fn)
+    if in_st != "ok":
+        return [], [("proc_net_unix", in_val)]
+    target_inodes = in_val
+    if not target_inodes:
+        return [], []
+    try:
+        proc_entries = listdir_fn("/proc")
+    except OSError as exc:
+        return [], [("proc", f"/proc unreadable: {exc.strerror or exc}")]
+    found = []
+    errors = []
+    for entry in proc_entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        st, val = verify_stray_candidate(
+            pid, uid, managed_raw, managed_real, target_paths, target_inodes,
+            stat_fn=stat_fn, open_fn=open_fn, readlink_fn=readlink_fn, listdir_fn=listdir_fn,
+        )
+        if st == "verified" and val:
+            found.append(val)
+        elif st == "indeterminate":
+            errors.append((pid, val or "indeterminate process metadata"))
+    return found, errors
+
+
+def _run_discover_main():
+    managed_raw = os.path.normpath(sys.argv[1]) + os.sep
+    managed_real = os.path.normpath(os.path.realpath(sys.argv[1])) + os.sep
+    sock_raw = os.path.normpath(sys.argv[2])
+    sock_real = os.path.normpath(os.path.realpath(sys.argv[2]))
+    uid = os.getuid()
+    target_paths = norm_variants(sock_raw) | norm_variants(sock_real)
+    found, errors = discover_strays(uid, managed_raw, managed_real, target_paths)
+    if errors:
+        detail = ", ".join(f"{who}: {msg}" for who, msg in errors)
+        print(f"codex-remote-control-watchdog: stray discovery indeterminate ({detail})", file=sys.stderr)
+        sys.exit(1)
+    for item in found:
+        print(item)
+
+
+if __name__ == "__main__":
+    _run_discover_main()
+PYEOF
+}
+
+# Race-free stray termination via Linux `os.pidfd_open` + `signal.pidfd_send_signal` (R11-08, R12-10, R13-08):
+# pins each verified `<pid>:<starttime>` via pidfd, re-verifies UID/cmdline/exe/socket-ownership
+# while holding pidfd open (distinguishing 'verified' / 'absent' / 'indeterminate' so EACCES fails
+# closed and aborts bootstrap!), signals strictly via `pidfd_send_signal`, and waits up to 2s.
+terminate_strays_pidfd() {
+    python3 -I - "$MANAGED" "$CONTROL_SOCK" "$@" <<'PYEOF'
+import errno, os, select, signal, sys, time
+
+
+def norm_variants(p):
+    out = {os.path.normpath(p)}
+    try:
+        out.add(os.path.normpath(os.path.realpath(p)))
+    except OSError:
+        pass
+    return out
+
+
+def listen_unix_target(sub_args):
+    for i, a in enumerate(sub_args):
+        if a == "--listen" and i + 1 < len(sub_args) and sub_args[i + 1].startswith("unix://"):
+            return sub_args[i + 1][7:]
+        if a.startswith("--listen=unix://"):
+            return a[16:]
+    return None
+
+
+def proc_stat_status(pid, open_fn=open):
+    """Return ('ok', starttime), ('absent', None), or ('indeterminate', reason) (R13-08)."""
+    try:
+        with open_fn(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"stat unreadable: {exc.strerror or exc}")
+    rparen = data.rfind(")")
+    if rparen < 0:
+        return ("indeterminate", "malformed /proc stat")
+    fields = data[rparen + 2:].split()
+    if len(fields) < 20 or not fields[19].isdigit():
+        return ("indeterminate", "malformed /proc stat")
+    if fields[0] == "Z":
+        return ("absent", None)
+    return ("ok", fields[19])
+
+
+def owns_target_socket_status(pid, target_inodes, listdir_fn=os.listdir, readlink_fn=os.readlink):
+    """Return 'owned', 'clear', or 'indeterminate' (R13-08: never swallow EACCES as clear)."""
+    try:
+        fds = listdir_fn(f"/proc/{pid}/fd")
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return "clear"
+        return "indeterminate"
+    had_indeterminate = False
+    for fd in fds:
+        try:
+            t = readlink_fn(f"/proc/{pid}/fd/{fd}")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            had_indeterminate = True
+            continue
+        if t.startswith("socket:[") and t.endswith("]") and t[8:-1] in target_inodes:
+            return "owned"
+    return "indeterminate" if had_indeterminate else "clear"
+
+
+def verify_pinned_status(
+    pid,
+    expected_start,
+    uid,
+    managed_raw,
+    managed_real,
+    target_paths,
+    target_inodes,
+    stat_fn=os.stat,
+    readlink_fn=os.readlink,
+    open_fn=open,
+    listdir_fn=os.listdir,
+):
+    """Post-pin three-way verification (R13-08): ('verified', None), ('absent', None), or
+    ('indeterminate', reason) so EACCES on any /proc metadata lookup aborts bootstrap!"""
+    try:
+        if stat_fn(f"/proc/{pid}").st_uid != uid:
+            return ("absent", None)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"stat unreadable: {exc.strerror or exc}")
+    try:
+        with open_fn(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode("utf-8", "surrogateescape") for a in f.read().split(b"\0") if a]
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"cmdline unreadable: {exc.strerror or exc}")
+    if len(args) < 3 or args[1] != "app-server":
+        return ("absent", None)
+    sub = args[2:]
+    if "daemon" in sub or "proxy" in sub:
+        return ("absent", None)
+    sock_arg = listen_unix_target(sub)
+    if not sock_arg or not (norm_variants(sock_arg) & target_paths):
+        return ("absent", None)
+    try:
+        exe = readlink_fn(f"/proc/{pid}/exe")
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return ("absent", None)
+        return ("indeterminate", f"exe unreadable: {exc.strerror or exc}")
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    exe_norm = os.path.normpath(exe)
+    if exe_norm.startswith(managed_raw) or exe_norm.startswith(managed_real):
+        return ("absent", None)
+    if os.path.basename(exe_norm) != "codex":
+        return ("absent", None)
+    fd_st = owns_target_socket_status(pid, target_inodes, listdir_fn=listdir_fn, readlink_fn=readlink_fn)
+    if fd_st == "indeterminate":
+        return ("indeterminate", "fd ownership unreadable")
+    if fd_st != "owned":
+        return ("absent", None)
+    st_kind, cur_start = proc_stat_status(pid, open_fn=open_fn)
+    if st_kind == "indeterminate":
+        return ("indeterminate", cur_start or "proc stat unreadable")
+    if st_kind == "ok" and cur_start == expected_start:
+        return ("verified", None)
+    return ("absent", None)
+
+
+def pin_targets_pidfd(
+    want,
+    uid,
+    managed_raw,
+    managed_real,
+    target_paths,
+    target_inodes,
+    pidfd_open_fn=os.pidfd_open,
+    verify_status_fn=verify_pinned_status,
+    select_fn=select.select,
+    close_fn=os.close,
+):
+    pinned = []
+    pin_errors = []
+    for pid, expected_start in want.items():
+        try:
+            pidfd = pidfd_open_fn(pid, 0)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            if exc.errno != errno.ESRCH:
+                pin_errors.append((pid, exc.strerror or str(exc)))
+            continue
+        keep = False
+        try:
+            st, reason = verify_status_fn(
+                pid, expected_start, uid, managed_raw, managed_real, target_paths, target_inodes
+            )
+            if st == "indeterminate":
+                pin_errors.append((pid, reason or "indeterminate post-pin metadata"))
+            elif st == "verified" and not select_fn([pidfd], [], [], 0)[0]:
+                pinned.append((pid, pidfd))
+                keep = True
+        except OSError as exc:
+            if exc.errno != errno.ESRCH:
+                pin_errors.append((pid, exc.strerror or str(exc)))
+            keep = False
+        finally:
+            if not keep:
+                try:
+                    close_fn(pidfd)
+                except OSError:
+                    pass
+    return pinned, pin_errors
+
+
+def _run_terminate_main():
+    managed_raw = os.path.normpath(sys.argv[1]) + os.sep
+    managed_real = os.path.normpath(os.path.realpath(sys.argv[1])) + os.sep
+    sock_raw = os.path.normpath(sys.argv[2])
+    sock_real = os.path.normpath(os.path.realpath(sys.argv[2]))
+    want = {}
+    for item in sys.argv[3:]:
+        if ":" in item:
+            p, st = item.split(":", 1)
+            if p.isdigit() and st:
+                want[int(p)] = st
+    if not want:
+        sys.exit(0)
+    uid = os.getuid()
+    target_paths = norm_variants(sock_raw) | norm_variants(sock_real)
+
+    target_inodes = set()
+    try:
+        with open("/proc/net/unix", "r", encoding="utf-8", errors="replace") as f:
+            next(f, None)
+            for line in f:
+                parts = line.strip().split(None, 7)
+                if len(parts) >= 8:
+                    path = parts[7]
+                    if path.startswith("/") and (norm_variants(path) & target_paths):
+                        target_inodes.add(parts[6])
+    except OSError as exc:
+        print(f"codex-remote-control-watchdog: /proc/net/unix unreadable: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if not target_inodes:
+        sys.exit(0)
+
+    pinned = []
+    try:
+        pinned, pin_errors = pin_targets_pidfd(
+            want, uid, managed_raw, managed_real, target_paths, target_inodes
+        )
+        if pin_errors:
+            detail = ", ".join(f"pid {p}: {msg}" for p, msg in pin_errors)
+            print(f"codex-remote-control-watchdog: failed to pin blocking app-server ({detail})", file=sys.stderr)
+            sys.exit(1)
+        if not pinned:
+            sys.exit(0)
+        print(" ".join(str(p) for p, _ in pinned))
+        sig_errors = []
+        for pid, pidfd in pinned:
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                if exc.errno != errno.ESRCH:
+                    sig_errors.append((pid, exc.strerror or str(exc)))
+        if sig_errors:
+            detail = ", ".join(f"pid {p}: {msg}" for p, msg in sig_errors)
+            print(f"codex-remote-control-watchdog: failed to signal blocking app-server ({detail})", file=sys.stderr)
+            sys.exit(1)
+        deadline = time.monotonic() + 2.0
+        rem_items = list(pinned)
+        while rem_items and time.monotonic() < deadline:
+            ready, _, _ = select.select(
+                [fd for _, fd in rem_items],
+                [],
+                [],
+                min(0.05, max(0.0, deadline - time.monotonic())),
+            )
+            if ready:
+                ready_set = set(ready)
+                rem_items = [(p, fd) for p, fd in rem_items if fd not in ready_set]
+        if rem_items:
+            alive = " ".join(str(p) for p, _ in rem_items)
+            print(
+                f"codex-remote-control-watchdog: blocking app-server ({alive}) did not exit after SIGTERM",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    finally:
+        for _, pidfd in pinned:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    _run_terminate_main()
+PYEOF
+}
+
+# Read-only query of the running daemon's relay status directly over $CONTROL_SOCK (AF_UNIX
+# WebSocket + SO_PEERCRED UID verification). Never launches, starts, or restarts any process.
+query_relay_status_readonly() {
+    python3 -I - "$CONTROL_SOCK" <<'PYEOF' 2>/dev/null
+import base64, json, os, socket, struct, sys
+
+sock_path = sys.argv[1]
+if not os.path.exists(sock_path):
+    print("unknown")
+    sys.exit(0)
+
+def send_ws_text(s, text):
+    data = text.encode("utf-8")
+    mask = os.urandom(4)
+    n = len(data)
+    if n < 126:
+        hdr = bytes([0x81, 0x80 | n])
+    elif n < 65536:
+        hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+    else:
+        hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    s.sendall(hdr + mask + masked)
+
+def recv_exact(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise EOFError()
+        buf += chunk
+    return buf
+
+def read_ws_json(s):
+    for _ in range(16):
+        hdr = recv_exact(s, 2)
+        op = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", recv_exact(s, 2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", recv_exact(s, 8))[0]
+        if length > 256 * 1024:
+            raise ValueError("oversized frame")
+        mask = recv_exact(s, 4) if masked else b""
+        payload = recv_exact(s, length)
+        if masked:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        if op == 0x8:
+            return None
+        if op == 0x1:
+            return json.loads(payload.decode("utf-8"))
+    return None
+
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    s.connect(sock_path)
+    # Verify same-UID peer via Linux SO_PEERCRED (pid, uid, gid = 3i)
+    if hasattr(socket, "SO_PEERCRED"):
+        creds = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, peer_uid, _ = struct.unpack("3i", creds)
+        if peer_uid != os.getuid():
+            print("unknown")
+            sys.exit(0)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        "GET / HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    s.sendall(req.encode("ascii"))
+    resp = b""
+    while b"\r\n\r\n" not in resp and len(resp) < 8192:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    if b" 101 " not in resp.split(b"\r\n", 1)[0]:
+        print("unknown")
+        sys.exit(0)
+    send_ws_text(s, json.dumps({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"clientInfo": {"name": "codex-watchdog", "version": "0.1"}},
+    }))
+    _ = read_ws_json(s)
+    send_ws_text(s, json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "remoteControl/status/read", "params": None,
+    }))
+    for _ in range(8):
+        msg = read_ws_json(s)
+        if not isinstance(msg, dict):
+            break
+        if msg.get("id") == 1:
+            st = (msg.get("result") or {}).get("status")
+            allowed = {"connected", "errored", "disconnected", "connecting", "unknown"}
+            print(st if isinstance(st, str) and st in allowed else "unknown")
+            sys.exit(0)
+    print("unknown")
+except Exception:
+    print("unknown")
+PYEOF
 }
 
 # When the relay refused the service (pid $1) in the last 3 minutes with "409 Remote app server
-# already online", prints which Codex app holds the link instead. Reads Codex's own log and state
-# databases, read-only; prints nothing on any other outcome or error.
+# already online", prints an allowlisted Codex app name holding the link. Reads Codex's own log
+# and state databases, read-only; prints nothing on any other outcome or error.
 held_by() {
     python3 -I - "$1" <<'PYEOF' 2>/dev/null
 import contextlib, glob, os, sqlite3, sys, time, urllib.parse
@@ -70,6 +808,13 @@ except Exception:
     hit = False
 if not hit:
     sys.exit(0)
+ALLOW = {
+    "codex desktop": "Codex Desktop",
+    "codex cli": "Codex CLI",
+    "codex ide": "Codex IDE",
+    "codex app": "Codex app",
+    "codex": "Codex app",
+}
 name = "another Codex app"
 try:
     with db("state_*.sqlite") as con:
@@ -77,9 +822,11 @@ try:
             "select app_server_client_name from remote_control_enrollments where remote_control_enabled = 1"
             " and app_server_client_name != '' and server_id in"
             " (select server_id from remote_control_enrollments where app_server_client_name = '')").fetchall()
-    names = sorted({"".join(c for c in r[0] if c.isprintable())[:40] for r in rows if r[0]})
-    if names:
-        name = " or ".join(names)
+    matched = sorted({ALLOW[r[0].strip().lower()] for r in rows if isinstance(r[0], str) and r[0].strip().lower() in ALLOW})
+    if matched == ["Codex CLI", "Codex Desktop"]:
+        name = "Codex Desktop or Codex CLI"
+    elif len(matched) == 1:
+        name = matched[0]
 except Exception:
     pass
 print(name)
@@ -88,45 +835,139 @@ PYEOF
 
 status_of() {
     printf '%s' "$1" | python3 -I -c 'import json,sys
-try: print(json.load(sys.stdin).get("status") or "unknown")
-except Exception: print("unknown")'
+try:
+    st = json.load(sys.stdin).get("status") or "unknown"
+    print(st if st in {"connected","errored","disconnected","connecting","unknown"} else "unknown")
+except Exception:
+    print("unknown")'
 }
 
+# Dedicated targeted stray-stop mode (R2-03, R3-01, R3-07):
+# Delegates to the dedicated versioned `codex-remote-stop-stray` helper when installed alongside
+# this script, and otherwise runs the exact same verified stop + bounded exit poll + unchanged
+# abandoned-socket cleanup inline. Never touches the managed daemon or $STATE/$HELD.
+if [ "$MODE" = "stop-stray" ]; then
+    SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
+    if [ -n "$SCRIPT_DIR" ] && [ -x "$SCRIPT_DIR/codex-remote-stop-stray" ]; then
+        exec "$SCRIPT_DIR/codex-remote-stop-stray" "${@:2}"
+    fi
+    if [ -x "$HOME/.local/bin/codex-remote-stop-stray" ]; then
+        exec "$HOME/.local/bin/codex-remote-stop-stray" "${@:2}"
+    fi
+    echo "codex-remote-control-watchdog: codex-remote-stop-stray helper missing" >&2
+    exit 1
+fi
+
+# Strictly read-only observation mode (R2-03):
+# Returns BEFORE any start/restart command, process kill, or $STATE/$HELD mutation.
+if [ "$MODE" = "check-only" ]; then
+    mpid=$(managed_pid || true)
+    if [ -z "$mpid" ]; then
+        stray_out=""
+        if ! stray_out=$(stray_servers); then
+            echo "unable to inspect unmanaged app-servers" >&2
+            exit 1
+        fi
+        strays=()
+        if [ -n "$stray_out" ]; then
+            mapfile -t strays <<< "$stray_out"
+        fi
+        if [ "${#strays[@]}" -gt 0 ]; then
+            echo "unmanaged app-server is blocking the background service"
+        else
+            echo "background service not running"
+        fi
+        exit 1
+    fi
+    status=$(query_relay_status_readonly)
+    if [ "$status" = "connected" ]; then
+        echo "relay status=connected"
+        exit 0
+    fi
+    holder=$(held_by "$mpid")
+    if [ -n "$holder" ]; then
+        echo "phone link held by $holder on this computer; not restarting"
+        exit 0
+    fi
+    echo "relay status=$status"
+    exit 1
+fi
+
+# Serialize all mutating start/bootstrap/stray-replace/restart paths against codex-remote-stop-stray (R5-06).
+acquire_repair_lock
+
 if ! managed_running; then
-    strays=$(stray_servers)
-    if [ -n "$strays" ]; then
-        echo "unmanaged app-server (${strays//$'\n'/ }) is blocking the background service; replacing it"
-        kill -TERM $strays 2>/dev/null
-        sleep 2
-        detached "$CODEX" app-server daemon bootstrap --remote-control >/dev/null 2>&1 || echo "bootstrap failed"
+    stray_out=""
+    if ! stray_out=$(stray_servers); then
+        echo "failed to inspect unmanaged app-servers; aborting start/bootstrap" >&2
+        exit 1
+    fi
+    strays=()
+    if [ -n "$stray_out" ]; then
+        mapfile -t strays <<< "$stray_out"
+    fi
+    rc=0
+    if [ "${#strays[@]}" -gt 0 ]; then
+        if [ "$MODE" = "start-only" ]; then
+            echo "unmanaged app-server is blocking the background service; run repair to replace it"
+            exit 1
+        fi
+        if ! stopped_pids=$(terminate_strays_pidfd "${strays[@]}"); then
+            echo "failed to stop blocking unmanaged app-server; aborting bootstrap" >&2
+            exit 1
+        fi
+        if [ -n "$stopped_pids" ]; then
+            echo "unmanaged app-server ($stopped_pids) is blocking the background service; replacing it"
+        fi
+        if ! detached "$CODEX" app-server daemon bootstrap --remote-control >/dev/null 2>&1; then
+            echo "bootstrap failed"
+            rc=1
+        fi
     else
         echo "background service not running; starting it"
-        detached "$CODEX" remote-control start --json >/dev/null 2>&1 || echo "start failed"
+        if ! detached "$CODEX" remote-control start --json >/dev/null 2>&1; then
+            echo "start failed"
+            rc=1
+        fi
     fi
     sleep 2
-    managed_running && echo "background service is back" || echo "background service still not running"
-    rm -f "$STATE" "$HELD"
-    exit 0
+    if managed_running; then
+        echo "background service is back"
+    else
+        echo "background service still not running"
+        rc=1
+    fi
+    rm -f -- "$STATE" "$HELD"
+    exit "$rc"
 fi
 
 # Running: check the relay connection (does not launch anything when the service is up).
-status=$(status_of "$(timeout 20 "$CODEX" remote-control start --json 2>/dev/null | tail -n 1)")
+if [ "$MODE" = "start-only" ]; then
+    exit 0
+fi
+status=$(status_of "$(timeout 20 "$CODEX" remote-control start --json 9>&- 2>/dev/null | tail -n 1)")
 if [ "$status" = "connected" ]; then
     if [ -f "$STATE" ] || [ -f "$HELD" ]; then
         echo "connected again"
-        rm -f "$STATE" "$HELD"
+        rm -f -- "$STATE" "$HELD"
     fi
     exit 0
 fi
-holder=$(held_by "$(managed_pid)")
+mpid=$(managed_pid || true)
+holder=""
+if [ -n "$mpid" ]; then
+    holder=$(held_by "$mpid")
+fi
 if [ -n "$holder" ]; then
     [ -f "$HELD" ] || echo "phone link held by $holder on this computer; not restarting"
     held_tmp="$HELD.$$"
-    printf '%s\n' "$holder" > "$held_tmp" && mv -f "$held_tmp" "$HELD"
-    rm -f "$STATE"
+    if printf '%s\n' "$holder" > "$held_tmp" && mv -f -- "$held_tmp" "$HELD"; then
+        held_tmp=""
+    fi
+    rm -f -- "$STATE"
     exit 0
 fi
-rm -f "$HELD"
+rm -f -- "$HELD"
 # The counter is read as plain digits only (never evaluated as shell arithmetic).
 misses=$(cat "$STATE" 2>/dev/null || true)
 case $misses in '' | *[!0-9]*) misses=0 ;; esac
@@ -134,8 +975,12 @@ misses=$((10#$misses + 1))
 echo "relay status=$status (miss $misses of 3)"
 if [ "$misses" -ge 3 ]; then
     echo "restarting background service"
-    detached "$CODEX" app-server daemon restart >/dev/null 2>&1 || echo "restart failed"
-    rm -f "$STATE"
+    if ! detached "$CODEX" app-server daemon restart >/dev/null 2>&1; then
+        echo "restart failed"
+        rm -f -- "$STATE"
+        exit 1
+    fi
+    rm -f -- "$STATE"
 else
-    echo "$misses" > "$STATE"
+    printf '%s\n' "$misses" > "$STATE"
 fi

@@ -31,8 +31,12 @@ It fetches only when you open it, never in the background.
   **Start / Restart / Stop** controls (asking twice whenever active sessions or panes would be ended).
 - **One-click fixes**: start or restart a service or daemon, or replace a stray Codex server. Anything
   that would end running sessions asks twice.
-- **Fast**: opens instantly with the last numbers, then streams in fresh ones. The first frame takes under
-  10 ms, and the live parts arrive within about half a second.
+- **Fast**: saved snapshot data is preloaded asynchronously on startup so it is immediately available
+  from memory when you open the popover, then fresh data streams in. Regression budgets enforce
+  collector Frame 1 `<= 50 ms` p95 warm / `<= 100 ms` p95 cold (up to a `40 ms` local-check soft-wait
+  window) and visible-paint tab switches `< 40 ms` p95 at both 1× and 2× HiDPI (typical quiet-host
+  measurements: `~6–8 ms` Frame 1 p95, `~17 ms` median / `~19–22 ms` p95 tab switches); remote API
+  parts arrive within about half a second.
 - **Quit and open like an app**: the power button in the menu takes it off the top bar, and it stays
   off after you log in again. Open **AI Tracker** from Activities to bring it back. There is only
   ever one copy.
@@ -51,7 +55,7 @@ cd ai-tracker-fedora-linux
 ./install.sh
 ```
 
-Log out and back in once. After that, `./install.sh` updates the widget in place.
+Log out and back in once. After that, `./install.sh` updates the collector, widget, app launcher, and the dedicated `codex-remote-stop-stray` helper in place (background systemd worker units are only installed with `--workers`).
 
 To quit it, click the power button next to **Refresh**, or right-click **AI Tracker** in Activities
 and choose **Quit**. To open it again, open **AI Tracker** from Activities. From a terminal:

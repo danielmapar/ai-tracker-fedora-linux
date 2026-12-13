@@ -60,16 +60,21 @@ verify/                        headless GNOME Shell tests and the demo recorder,
 install.sh                     build + install (+ hot reload once the loader is live)
 ```
 
-`install.sh` gives every UI build its own file name (`ui-<timestamp>.js`, named in `ui-current`). GNOME
-caches ES modules by URL for the whole session, so this lets a running shell load a new build with a
-disable/enable instead of a logout. Only a change to `extension.js` itself needs a re-login.
+`install.sh` gives every UI build its own versioned directory (`builds/<timestamp>/ui.js` plus nested `lib/*.js`,
+named in `ui-current`). GNOME caches ES modules by URL for the whole session, so this lets a running shell load a
+new build with a disable/enable instead of a logout. Only a change to `extension.js` itself needs a re-login.
 
 ## Streaming
 
-The widget runs `agent-usage --stream`. Each line it prints is a complete JSON snapshot:
+Saved snapshot data is preloaded asynchronously on startup so it is immediately available from memory
+when you open the popover, then the widget runs `agent-usage --stream`. Each line the collector prints
+is a complete JSON snapshot:
 
-1. The first line arrives after the local checks, under 10 ms in. It lists the parts still loading
-   under `"pending"`, filled in with their last saved values.
+1. The first live frame arrives once local checks complete or the collector's `40 ms` soft-wait window
+   elapses (enforced regression budgets: `<= 50 ms` p95 warm / `<= 100 ms` p95 cold across 100-run
+   benchmarks; typical quiet-host Frame 1 p95 `~6–8 ms`). Visible-paint tab switches enforce a `< 40 ms`
+   p95 budget at both 1× and 2× HiDPI (typical quiet-host `~17 ms` median / `~19–22 ms` p95). The first
+   frame lists slower remote parts still loading under `"pending"`, filled in with their last saved values.
 2. Then one line arrives as each part lands: Claude limits after about 0.25 s, Codex after about 0.4 s.
 3. The last line has `"pending": []`.
 
@@ -157,11 +162,12 @@ The widget is a GNOME Shell extension, and GNOME runs at most one copy of an ext
 - **Files written.** Only in `~/.cache/agent-usage/`, with the folder at mode 0700 and the files at
   0600:
   - `last-snapshot.json`: the last output, including your account emails and session titles;
-  - `claude-tokens-v1.bin`, `gemini-tokens-v1.bin`: transcript token counts;
+  - `claude-tokens-v1.bin`, `gemini-tokens-v1.bin` (plus optional digest-bound overflow shards `*.s0`,
+    `*.s1`, … if daily deduplication entries exceed the 3 MiB per-file budget): transcript token counts;
   - `claude-usage-last.json`, `codex-usage-last.json`, `codex-tokens-last.json`, `gemini-usage-last.json`:
     the last good limits and token totals, shown with their time when a live call fails (for example a
     slow backend response or a stopped service);
-  - `claude-drops-v2.json`, `codex-events-v1.json`, `gemini-drops-v1.json`: journal cursors and today's
+  - `claude-drops-v3.json`, `codex-events-v2.json`, `gemini-drops-v2.json`: journal cursors and today's
     events.
 - **Commands.** The widget runs only fixed commands: the collector, `systemctl --user …`,
   `systemd-run --user --scope …` (`codex app-server daemon restart` / `agy remote-control start`), and
@@ -200,8 +206,9 @@ covers:
 - **Lifecycle:** reloading in place, destroying mid-run (the app link goes too), no saved snapshot,
   and leftover copies removed while other extensions' buttons stay.
 
-`AU_E2E_ONLY='Account|Limits' sh verify/e2e.sh` runs a subset. It writes one screenshot per test and
-`e2e-results.json` to `verify/out-e2e/`.
+`AU_ALLOW_PARTIAL=1 AU_E2E_ONLY='Account|Limits' sh verify/e2e.sh` runs a diagnostic subset (or
+`AU_ALLOW_PARTIAL=1 sh verify/e2e.sh` without extra collector scenarios). It writes one screenshot
+per test and `e2e-results.json` to `verify/out-e2e/`.
 
 `verify/demo.sh` records `docs/demo.gif` in the same sandbox, driving the widget with a virtual mouse.
 

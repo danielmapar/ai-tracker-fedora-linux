@@ -5,24 +5,30 @@ Serves the JSON-RPC calls the collector makes, either as the background service'
 (`python3 fake_codex.py app-server`, like the private `codex app-server` fallback).
 
 Behaviour comes from a JSON file named by $FAKE_CODEX_CONFIG (re-read on every call):
-  {"fail": {"account/usage/read": "simulated outage"}, "slow": {"account/usage/read": 9}}
+  {"fail": {"account/usage/read": "simulated outage"}, "slow": {"account/usage/read": 9},
+   "account": {"email": "other@example.com", "planType": "pro", "type": "chatgpt"}}
 Every call is appended to $FAKE_CODEX_LOG. All data is made up.
 """
-import base64, hashlib, json, os, socket, struct, sys, threading, time
+import base64, datetime, hashlib, json, os, socket, struct, sys, threading, time
+
+
+_CFG_LOCK = threading.Lock()
 
 
 def _today(offset_days=0):
-    return time.strftime("%Y-%m-%d", time.localtime(time.time() + offset_days * 86400))
+    return (datetime.date.today() + datetime.timedelta(days=offset_days)).isoformat()
 
 
 def answer(method):
     now = int(time.time())
+    cfg_path = os.environ.get("FAKE_CODEX_CONFIG", "")
     cfg = {}
-    try:
-        with open(os.environ.get("FAKE_CODEX_CONFIG", "")) as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        pass
+    with _CFG_LOCK:
+        try:
+            with open(cfg_path) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            pass
     try:
         with open(os.environ["FAKE_CODEX_LOG"], "a") as f:
             f.write(method + "\n")
@@ -34,18 +40,60 @@ def answer(method):
     if method == "initialize":
         return {"userAgent": "fake-codex/0.0"}, None
     if method == "account/read":
+        if "raw_account_result" in cfg:
+            return cfg["raw_account_result"], None
+        if "account" in cfg:
+            return {"account": cfg["account"]}, None
         return {"account": {"email": "codex-user@example.com", "planType": "plus", "type": "chatgpt"}}, None
+    # Deterministic mid-collection account switch / post-read failure hooks (R12-06, R13-07):
+    # atomically update FAKE_CODEX_CONFIG before replying so the collector's subsequent
+    # POST_ACCOUNT_READ on the same session observes the exact intended transition with zero race.
+    if (cfg.get("switch_on_method") == method or cfg.get("fail_account_after_method") == method) and cfg_path:
+        with _CFG_LOCK:
+            try:
+                with open(cfg_path) as f:
+                    latest = json.load(f)
+                mutated = False
+                if latest.get("switch_on_method") == method:
+                    latest.pop("switch_on_method", None)
+                    if "switch_to_raw_account" in latest:
+                        latest["raw_account_result"] = latest.pop("switch_to_raw_account")
+                        latest.pop("account", None)
+                    elif "switch_to_account" in latest:
+                        latest["account"] = latest.pop("switch_to_account")
+                        latest.pop("raw_account_result", None)
+                    mutated = True
+                if latest.get("fail_account_after_method") == method:
+                    latest.pop("fail_account_after_method", None)
+                    latest.setdefault("fail", {})["account/read"] = latest.pop(
+                        "fail_account_reason", "simulated post-read failure"
+                    )
+                    mutated = True
+                if mutated:
+                    tmp_path = cfg_path + f".tmp.{os.getpid()}.{threading.get_ident()}"
+                    with open(tmp_path, "w") as tf:
+                        json.dump(latest, tf)
+                    os.replace(tmp_path, cfg_path)
+            except (OSError, ValueError):
+                pass
     if method == "account/rateLimits/read":
+        if "rateLimitsByLimitId" in cfg:
+            return {"rateLimits": cfg.get("rateLimits", {}), "rateLimitsByLimitId": cfg["rateLimitsByLimitId"]}, None
+        if "rateLimits" in cfg:
+            return {"rateLimits": cfg["rateLimits"]}, None
         return {"rateLimits": {
             "primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": now + 4 * 3600},
             "secondary": {"usedPercent": 11, "windowDurationMins": 10080, "resetsAt": now + 3 * 86400},
             "credits": {"hasCredits": True, "unlimited": False, "balance": "500"},
             "rateLimitReachedType": None}}, None
     if method == "account/usage/read":
-        days = [{"startDate": _today(-i), "tokens": 1_000_000 * (i + 1)} for i in range(9, -1, -1)]
-        return {"dailyUsageBuckets": days, "summary": {"lifetimeTokens": 1_840_000_000}}, None
+        days = cfg.get("dailyUsageBuckets") or [
+            {"startDate": _today(-i), "tokens": 1_000_000 * (i + 1)} for i in range(9, -1, -1)
+        ]
+        lifetime = cfg.get("lifetimeTokens", 1_840_000_000)
+        return {"dailyUsageBuckets": days, "summary": {"lifetimeTokens": lifetime}}, None
     if method == "remoteControl/status/read":
-        return {"status": cfg.get("relay", "connected"), "serverName": "my-laptop",
+        return {"status": cfg.get("relay", "connected"), "serverName": cfg.get("relayServerName", "my-laptop"),
                 "installationId": "fake-installation", "environmentId": "fake-environment"}, None
     return None, f"unknown method {method}"
 
@@ -54,6 +102,13 @@ def reply(msg):
     """The response line for one JSON-RPC message, or None for a notification."""
     if "id" not in msg:
         return None
+    id_log = os.environ.get("FAKE_CODEX_ID_LOG")
+    if id_log:
+        try:
+            with open(id_log, "a") as f:
+                f.write(f"{msg['id']}:{msg.get('method', '')}\n")
+        except OSError:
+            pass
     result, err = answer(msg.get("method", ""))
     if err is not None:
         return {"id": msg["id"], "error": {"code": -32000, "message": err}}
@@ -139,15 +194,32 @@ def serve_socket(path):
 
 
 if __name__ == "__main__":
-    # `codex app-server` over stdio (the collector's private fallback). Anything else: a spy that
-    # records the call and fails, so a test notices if the collector ever runs another codex command.
+    # `codex app-server` over stdio (the collector's private fallback). Handles pipelined requests
+    # concurrently after `initialize`, matching a real async app-server so a slow request never
+    # blocks faster concurrent replies.
     if sys.argv[1:] == ["app-server"]:
-        for line in sys.stdin:
-            if line.strip():
-                out = reply(json.loads(line))
-                if out is not None:
+        write_lock = threading.Lock()
+        workers = []
+
+        def emit(msg):
+            out = reply(msg)
+            if out is not None:
+                with write_lock:
                     sys.stdout.write(json.dumps(out) + "\n")
                     sys.stdout.flush()
+
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            if msg.get("method") == "initialize":
+                emit(msg)
+            elif "id" in msg:
+                t = threading.Thread(target=emit, args=(msg,), daemon=True)
+                t.start()
+                workers.append(t)
+        for t in workers:
+            t.join()
     else:
         with open(os.environ.get("FAKE_CODEX_LOG", "/dev/null"), "a") as f:
             f.write("UNEXPECTED codex " + " ".join(sys.argv[1:]) + "\n")

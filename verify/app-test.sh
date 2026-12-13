@@ -117,12 +117,73 @@ run --bogus
 check "$code" 2 "unknown option: exits 2"
 run --help
 has "$out" "ai-tracker --quit" "--help: shows usage"
-# 13. The desktop entry: valid, starts the script, and has a Quit action.
-sed "s|@BIN@|$T/bin|g" "$REPO/app/io.github.danielmapar.AiTracker.desktop.in" > "$T/io.github.danielmapar.AiTracker.desktop"
+# 13. The desktop entry: valid, starts the script, handles special chars in BIN, and has a Quit action.
+render_desktop() {
+    python3 -I - "$REPO/app/io.github.danielmapar.AiTracker.desktop.in" "$1" "$2" <<'PY'
+import pathlib, sys
+src, dst, bin_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+escaped = (bin_dir.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%"))
+pathlib.Path(dst).write_text(pathlib.Path(src).read_text(encoding="utf-8").replace("@BIN@", escaped), encoding="utf-8")
+PY
+}
+render_desktop "$T/io.github.danielmapar.AiTracker.desktop" "$T/bin"
 check "$(desktop-file-validate "$T/io.github.danielmapar.AiTracker.desktop" 2>&1)" "" "desktop entry: valid"
 check "$(grep -c "^Exec=\"$T/bin/ai-tracker\"\$" "$T/io.github.danielmapar.AiTracker.desktop")" 1 "desktop entry: opens the app"
 check "$(grep -c "^Exec=\"$T/bin/ai-tracker\" --quit\$" "$T/io.github.danielmapar.AiTracker.desktop")" 1 "desktop entry: Quit action"
+render_desktop "$T/special.desktop" "$T/a b&c|d"
+check "$(desktop-file-validate "$T/special.desktop" 2>&1)" "" "desktop entry: valid with spaces, & and | in path"
+check "$(grep -cF "Exec=\"$T/a b&c|d/ai-tracker\"" "$T/special.desktop")" 2 "desktop entry: preserves literal &, | and spaces"
 check "$(python3 -I -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1]); print("ok")' "$REPO/app/io.github.danielmapar.AiTracker.svg")" ok "icon: well-formed SVG"
+
+# 14. Real ./install.sh ordinary-upgrade execution test in an isolated fake HOME (R3-01, R4-03):
+# runs the ACTUAL installer against fake shims with a pre-existing legacy watchdog + worker unit,
+# asserting codex-remote-stop-stray is installed at 0755 with exact version while legacy files are untouched.
+FAKE_HOME="$T/fake-home"
+INST_BIN="$T/inst-shims"
+mkdir -p "$FAKE_HOME/.local/bin" "$FAKE_HOME/.config/systemd/user" "$INST_BIN"
+printf '#!/bin/sh\necho LEGACY_WATCHDOG_SENTINEL\n' > "$FAKE_HOME/.local/bin/codex-remote-control-watchdog"
+chmod 755 "$FAKE_HOME/.local/bin/codex-remote-control-watchdog"
+printf '[Unit]\nDescription=LEGACY_UNIT_SENTINEL\n' > "$FAKE_HOME/.config/systemd/user/codex-remote-control.service"
+legacy_wd_sha=$(sha256sum "$FAKE_HOME/.local/bin/codex-remote-control-watchdog" | awk '{print $1}')
+legacy_unit_sha=$(sha256sum "$FAKE_HOME/.config/systemd/user/codex-remote-control.service" | awk '{print $1}')
+
+cat > "$INST_BIN/cargo" <<'EOF'
+#!/bin/sh
+[ -x "$REPO_FOR_SHIM/collector/target/release/agent-usage" ] && exit 0
+exec "${REAL_CARGO:-cargo}" "$@"
+EOF
+cat > "$INST_BIN/gsettings" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "get" ] && echo "@as []"
+exit 0
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$INST_BIN/update-desktop-database"
+printf '#!/bin/sh\nexit 0\n' > "$INST_BIN/gtk-update-icon-cache"
+printf '#!/bin/sh\nexit 0\n' > "$INST_BIN/gnome-extensions"
+printf '#!/bin/sh\nexit 1\n' > "$INST_BIN/pgrep"
+chmod 755 "$INST_BIN"/cargo "$INST_BIN"/gsettings "$INST_BIN"/update-desktop-database \
+    "$INST_BIN"/gtk-update-icon-cache "$INST_BIN"/gnome-extensions "$INST_BIN"/pgrep
+
+REAL_CARGO=$(command -v cargo || echo "$HOME/.cargo/bin/cargo")
+inst_rc=0
+HOME="$FAKE_HOME" XDG_DATA_HOME="$FAKE_HOME/.local/share" XDG_CONFIG_HOME="$FAKE_HOME/.config" \
+    CARGO="$INST_BIN/cargo" REAL_CARGO="$REAL_CARGO" REPO_FOR_SHIM="$REPO" \
+    PATH="$INST_BIN:/usr/bin:/bin" bash "$REPO/install.sh" > "$T/install.out" 2>&1 || inst_rc=$?
+check "$inst_rc" 0 "real install.sh: ordinary upgrade exits 0 in isolated fake HOME"
+check "$(stat -c %a "$FAKE_HOME/.local/bin/codex-remote-stop-stray" 2>/dev/null || echo missing)" "755" \
+    "real install.sh: installs codex-remote-stop-stray with mode 0755"
+check "$("$FAKE_HOME/.local/bin/codex-remote-stop-stray" --version 2>/dev/null || echo err)" \
+    "codex-remote-stop-stray 1" "real install.sh: codex-remote-stop-stray --version matches"
+check "$(sha256sum "$FAKE_HOME/.local/bin/codex-remote-control-watchdog" | awk '{print $1}')" \
+    "$legacy_wd_sha" "real install.sh: legacy watchdog byte-identical"
+check "$(sha256sum "$FAKE_HOME/.config/systemd/user/codex-remote-control.service" | awk '{print $1}')" \
+    "$legacy_unit_sha" "real install.sh: existing worker systemd unit untouched"
+check "$(desktop-file-validate "$FAKE_HOME/.local/share/applications/io.github.danielmapar.AiTracker.desktop" 2>&1)" \
+    "" "real install.sh: installed desktop entry valid"
+ui_cur=$(cat "$FAKE_HOME/.local/share/gnome-shell/extensions/ai-tracker@danielmapar/ui-current" 2>/dev/null || true)
+build_dir=$(dirname "$ui_cur")
+check "$([ -f "$FAKE_HOME/.local/share/gnome-shell/extensions/ai-tracker@danielmapar/$build_dir/lib/actionRunner.js" ] && echo ok || echo missing)" \
+    "ok" "real install.sh: installs versioned nested lib/ modules"
 
 echo "app: $pass passed, $fail failed"
 [ "$fail" = 0 ]

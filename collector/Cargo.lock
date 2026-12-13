@@ -12,6 +12,7 @@ dependencies = [
  "serde_json",
  "tungstenite",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

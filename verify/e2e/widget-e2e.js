@@ -7,6 +7,8 @@
 // Each test drives the widget like a person would (open the menu, switch tabs, click buttons) and
 // checks what is on screen and which commands were run. Results: e2e-results.json, checks.txt and
 // one screenshot per test in the output folder.
+import Atk from 'gi://Atk';
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
@@ -93,7 +95,7 @@ async function shot(name, actor) {
     const [x, y] = actor.get_transformed_position();
     const [w, h] = actor.get_transformed_size();
     if (!(w >= 2 && h >= 2))
-        return;
+        throw new Failure(`empty screenshot geometry for ${name}: ${w}x${h}`);
     const file = Gio.File.new_for_path(`${OUT}/${name}.png`);
     const stream = file.replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
     const pad = 10;
@@ -122,7 +124,9 @@ const appOpen = () => runCommand(['gdbus', 'call', '--session', '--dest', 'org.g
     '--object-path', '/io/github/danielmapar/AiTracker', '--method', 'io.github.danielmapar.AiTracker.Open']);
 // Our widgets in the top bar (any build, or the old "Agent Usage" extension's).
 const widgetsInPanel = () => Object.values(Main.panel.statusArea)
-    .filter(a => a.constructor.name === 'AgentUsageIndicator' || a.accessible_name === 'Agent Usage').length;
+    .filter(a => a.constructor.name === 'AgentUsageIndicator' ||
+        a.accessible_name === 'Agent Usage' ||
+        a.accessible_name?.startsWith('AI Tracker')).length;
 
 // ---------- the suite ----------
 
@@ -205,6 +209,8 @@ export default class E2EExtension extends Extension {
         c.ind._rexErr = null;
         c.ind._actionMsg = null;
         c.ind._actionErr = null;
+        c.ind._switchPending?.clear();
+        c.ind._nowS = () => Date.now() / 1000;
         if (c.ind._rexExpanded)
             c.ind._rexExpanded = false;
         c.tab('claude');
@@ -251,6 +257,16 @@ export default class E2EExtension extends Extension {
         }
         const c = this._ctx();
         const results = [];
+        const screenshots = [];
+        if (only && TESTS.length === 0) {
+            results.push({
+                group: 'Filter',
+                name: `AU_E2E_ONLY=${only} matched 0 tests`,
+                status: 'FAIL',
+                ms: 0,
+                error: `AU_E2E_ONLY=${only} matched 0 tests`,
+            });
+        }
         let i = 0;
         for (const t of TESTS) {
             i++;
@@ -272,9 +288,16 @@ export default class E2EExtension extends Extension {
             }
             const slug = `${String(i).padStart(2, '0')}-${t.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60)}`;
             try {
-                if (this.ind?.menu?.isOpen)
+                if (this.ind?.menu?.isOpen) {
                     await shot(slug, this.ind.menu.actor);
-            } catch {}
+                    screenshots.push(`${slug}.png`);
+                }
+            } catch (e) {
+                if (status === 'PASS') {
+                    status = 'FAIL';
+                    error = `screenshot capture failed: ${e?.message ?? e}`;
+                }
+            }
             results.push({group: t.group, name: t.name, status, ms: Date.now() - t0, error});
             log(status, `${t.group} › ${t.name}`, error ?? '');
             try {
@@ -283,6 +306,7 @@ export default class E2EExtension extends Extension {
                 log('reset failed', `${e}`);
             }
         }
+        write(`${OUT}/screenshots.json`, JSON.stringify(screenshots, null, 1));
         write(`${OUT}/e2e-results.json`, JSON.stringify(results, null, 1));
         write(`${OUT}/checks.txt`, results.map(r => `${r.status} ${r.group} › ${r.name}${r.error ? `\n    ${r.error.split('\n')[0]}` : ''}`).join('\n') + '\n');
         write(`${OUT}/DONE`, results.some(r => r.status === 'FAIL') ? 'checks failed' : 'ok');
@@ -370,11 +394,14 @@ function defineTests(ext) {
         c.expectText(/^Updated \d\d:\d\d · \d+\.\d s$/m, 'footer');
     });
 
-    test('Streaming', 'the collector dies mid-run: the data stays, nothing stays dimmed, the footer says so', async c => {
+    test('Streaming', 'the collector dies mid-run: unfinished parts stay marked incomplete, nothing stays dimmed, footer warns', async c => {
         await c.show('dies');
         eq(c.ind._pending.size, 0, 'parts left loading');
         eq(c.ind._content.opacity, 255, 'content opacity');
-        c.expectText(/Collector stopped early/, 'footer warning');
+        ok(/Collector stopped early/.test(c.ind._lastError?.title ?? ''), `error title: ${c.ind._lastError?.title}`);
+        c.expectText(/Stopped early · saved/, 'R5-11: compact stopped-early footer');
+        ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), 'R5-11: stopped-early footer not ellipsized');
+        c.expectText(/saved · incomplete/, 'unfinished limits explicitly marked saved · incomplete');
     });
 
     test('Streaming', 'garbage output: the last good data stays, the footer warns', async c => {
@@ -384,6 +411,9 @@ function defineTests(ext) {
         ok(c.ind._lastError !== null, 'error recorded');
         c.expectText(/user@example\.com/, 'last data still shown');
         ok(c.ind._status.has_style_class_name('au-footer-warn'), 'footer in warning colour');
+        c.expectText(/Refresh failed · saved \d\d:\d\d/, 'R5-11: compact failure footer preserves saved timestamp');
+        ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), 'R5-11: failure footer fits without ellipsis');
+        ok(/Could not read usage data/.test(c.ind._status.accessible_name ?? ''), 'R5-11: detailed explanation preserved in accessible_name');
     });
 
     test('Streaming', 'a hung collector is stopped after 25 s and the footer says it timed out', async c => {
@@ -391,7 +421,8 @@ function defineTests(ext) {
         c.open();
         await waitFor(() => c.ind._proc === null, 'the watchdog to stop the run', 32000);
         ok(/timed out/.test(c.ind._lastError?.title ?? ''), `error title: ${c.ind._lastError?.title}`);
-        c.expectText(/Collector timed out/, 'footer');
+        c.expectText(/Timed out · saved/, 'R5-11: compact timed-out footer');
+        ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), 'R5-11: timed-out footer not ellipsized');
         // the fake collector's child still holds the pipe: Refresh must work anyway
         scenario('two', 0.1);
         const before = runs();
@@ -429,6 +460,7 @@ function defineTests(ext) {
     test('Account', 'shows the email, plan and login method on each tab', async c => {
         await c.show('healthy');
         c.expectText(/user@example\.com/); c.expectText(/^Pro$/m, 'Claude plan'); c.expectText(/claude\.ai login/);
+        c.expectNoText(/\[redacted-email\]/, 'Neon R15-01 / R15-10: personal Claude org never renders [redacted-email]');
         c.tab('codex'); await sleep(500);
         c.expectText(/^Plus$/m, 'Codex plan'); c.expectText(/ChatGPT login/);
         c.tab('gemini'); await sleep(500);
@@ -694,6 +726,60 @@ function defineTests(ext) {
         c.expectText(/^1\.84B$/m, 'lifetime still shown');
     });
 
+    test('Tokens', 'R3-11: live midnight rollover invalidates rendered daily totals even when refresh fails', async c => {
+        await c.show('healthy', 'codex');
+        c.expectText(/^24\.5M$/m, 'Codex today shown before midnight');
+        c.expectText(/^152\.0M$/m, 'Codex 7d shown before midnight');
+        c.expectText(/^1\.84B$/m, 'Codex lifetime shown before midnight');
+        c.tab('claude'); await sleep(150);
+        c.expectText(/^182\.0M$/m, 'Claude Tokens today shown before midnight');
+
+        // Advance clock across local midnight; failing collector refresh must NOT keep yesterday's daily totals.
+        const beforeMidnight = c.ind._localMidnight();
+        c.close(); await c.idle();
+        const futureEpoch = nowS() + 2 * 86400;
+        c.ind._nowS = () => futureEpoch;
+        scenario('garbage', 0.1);
+        c.tab('codex'); c.open();
+        await c.idle(); await sleep(150);
+        c.expectNoText(/^24\.5M$/m, 'yesterday Codex today invalidated on midnight reopen + failed refresh');
+        c.expectText(/^152\.0M$/m, 'Codex 7-day preserved across midnight');
+        c.expectText(/^1\.84B$/m, 'Codex lifetime preserved across midnight');
+        c.tab('claude'); await sleep(150);
+        c.expectNoText(/^182\.0M$/m, 'yesterday Claude Tokens today invalidated across midnight');
+
+        // R4-10 & R5-09: A late midnight-spanning streamed frame stamped with today's generated_at
+        // and yesterday's civil-date ("YYYY-MM-DD") _meta.collection_day (WITHOUT collected_at fallback)
+        // MUST NOT resurrect yesterday's daily totals for Codex or Claude, nor may stale last-good cache.
+        const prevCivilDay = GLib.DateTime.new_from_unix_local(beforeMidnight + 3600).format('%F');
+        const midFrame = JSON.parse(readText(`${SC}/healthy.json`));
+        midFrame.generated_at = futureEpoch;
+        midFrame._meta = {collection_day: prevCivilDay};
+        c.ind._accept(midFrame, 0.2, [], 'patch', c.ind._runSeq + 1);
+        await sleep(100);
+        c.expectNoText(/^182\.0M$/m, 'R5-09: civil-date midnight-spanning Claude frame keeps yesterday Tokens today hidden');
+        c.tab('codex'); await sleep(150);
+        c.expectNoText(/^24\.5M$/m, 'R5-09: civil-date midnight-spanning Codex frame keeps yesterday today hidden');
+        c.expectText(/^152\.0M$/m, 'R5-09: civil-date midnight-spanning Codex frame preserves 7-day');
+        c.expectText(/^1\.84B$/m, 'R5-09: civil-date midnight-spanning Codex frame preserves lifetime');
+
+        const staleFrame = JSON.parse(readText(`${SC}/healthy.json`));
+        staleFrame.generated_at = futureEpoch;
+        staleFrame.codex.tokens = {
+            error: 'timeout',
+            stale: {
+                account_email: 'user@example.com',
+                today: 24500000, last_7_days: 152000000, lifetime: 1840000000,
+                fetched_at: futureEpoch - 60, collection_day: prevCivilDay,
+            },
+        };
+        c.ind._accept(staleFrame, 0.2, [], 'patch', c.ind._runSeq + 2);
+        await sleep(100);
+        c.expectNoText(/^24\.5M$/m, 'R5-09: stale last-good with yesterday civil-date never resurrects today');
+        c.expectText(/^152\.0M$/m, 'R5-09: stale last-good preserves 7-day');
+        c.expectText(/^1\.84B$/m, 'R5-09: stale last-good preserves lifetime');
+    });
+
     // ---------------- remote access: Claude ----------------
     test('Remote · Claude', 'a connected server shows its sessions; all terminal sessions on Remote Control', async c => {
         await c.show('healthy');
@@ -704,10 +790,18 @@ function defineTests(ext) {
         eq(c.row('claude', 'Phone & web sessions').level, 'ok', 'server row');
     });
 
-    test('Remote · Claude', 'a terminal session not on Remote Control is named, with the /rc hint', async c => {
+    test('Remote · Claude', 'a terminal session not on Remote Control is named, with the unwrapped /rc hint', async c => {
         await c.show('heavy');
-        c.expectText(/2 of 3 on Remote Control · type \/rc in the others/);
+        c.expectText(/2 of 3 on Remote Control/);
+        c.expectText(/Type \/rc in the remaining terminal\./);
         c.expectText(/Not connected: api-refactor/);
+        walk(c.menu(), a => {
+            if (a instanceof St.Label && a.mapped &&
+                (a.has_style_class_name('au-row-detail') || a.has_style_class_name('au-row-hint'))) {
+                const layout = a.clutter_text.get_layout();
+                ok(!layout.is_ellipsized(), `actionable row text ellipsized: ${a.text}`);
+            }
+        });
     });
 
     test('Remote · Claude', 'auto-connect off is flagged', async c => {
@@ -753,17 +847,38 @@ function defineTests(ext) {
         eq(opened, 'https://claude.ai/code?environment=env_EXAMPLE', 'opened link');
     });
 
-    test('Remote · Claude', 'the copy button copies the link', async c => {
-        await c.show('healthy');
+    test('Remote · Claude', 'the copy button copies the link and preserves percent-encoded path separators (%26, %3D, %23)', async c => {
+        const encoded = 'https://claude.ai/code/env_1%26x%3D2%23frag?environment=env_OK';
+        await c.show(custom('encoded-link', 'healthy', d => { d.claude.workers.server.link = encoded; }));
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, 'before');
         await c.click(/Copy link/);
-        eq(await clipboardText(), 'https://claude.ai/code?environment=env_EXAMPLE', 'clipboard');
+        eq(await clipboardText(), encoded, 'clipboard preserves %26/%3D/%23 verbatim');
+
+        const orig = Gio.AppInfo.launch_default_for_uri;
+        let opened = null;
+        Gio.AppInfo.launch_default_for_uri = uri => { opened = uri; return true; };
+        try {
+            await c.click(/Open environment in browser/);
+        } finally {
+            Gio.AppInfo.launch_default_for_uri = orig;
+        }
+        eq(opened, encoded, 'browser launch preserves %26/%3D/%23 verbatim');
     });
 
-    test('Remote · Claude', 'a link that is not https://claude.ai is never offered', async c => {
-        await c.show(custom('badlink', 'healthy', d => { d.claude.workers.server.link = 'https://evil.example/code?environment=x'; }));
-        ok(!c.button(/Open environment in browser/), 'open button shown');
-        ok(!c.button(/Copy link/), 'copy button shown');
+    test('Remote · Claude', 'untrusted, userinfo, non-443 port, or wrong-path links are never offered', async c => {
+        for (const bad of [
+            'https://evil.example/code?environment=x',
+            'https://attacker.com@claude.ai/code?environment=x',
+            'https://claude.ai:8443/code?environment=x',
+            'https://claude.ai/not-code?environment=x',
+            'https://claude.ai/code?environment=env_OK&token=CANARY_QUERY',
+            'https://claude.ai/code?token=CANARY_QUERY',
+            'https://claude.ai/code\\evil',
+        ]) {
+            await c.show(custom('badlink', 'healthy', d => { d.claude.workers.server.link = bad; }));
+            ok(!c.button(/Open environment in browser/), `open button shown for ${bad}`);
+            ok(!c.button(/Copy link/), `copy button shown for ${bad}`);
+        }
     });
 
     // ---------------- remote access: Codex ----------------
@@ -782,7 +897,9 @@ function defineTests(ext) {
     });
 
     test('Remote · Codex', 'phone link down: "Restart service" asks first, then restarts it in its own scope', async c => {
-        await c.show(custom('relaydown', 'healthy', d => { d.codex.workers.service.relay = {status: 'errored', name: 'my-laptop'}; }), 'codex');
+        await c.show(custom('relaydown', 'healthy', d => {
+            d.codex.workers.service.relay = {status: 'errored', name: 'my-laptop', observation: 'verified'};
+        }), 'codex');
         c.expectText(/Phone link errored/);
         const b = await c.click(/^Restart service/);
         eq(b.label, 'Stops running Codex tasks · click again', 'armed warning');
@@ -790,18 +907,24 @@ function defineTests(ext) {
         await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*codex app-server daemon restart/.test(actions()), 'the restart command');
     });
 
-    test('Remote · Codex', 'service not running: "Start service" runs the watchdog once', async c => {
+    test('Remote · Codex', 'service not running: "Start service" runs non-destructive start in its own scope', async c => {
         await c.show('loggedout', 'codex');
         c.expectText(/Not running · phone access unavailable/);
         await c.click(/^Start service/);
-        await waitFor(() => /systemctl --user start codex-remote-control\.service/.test(actions()), 'the start command');
+        await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*codex remote-control start --json/.test(actions()), 'the non-destructive start command');
+        ok(!/codex-remote-control\.service/.test(actions()), 'Start service must not invoke mutating watchdog');
     });
 
-    test('Remote · Codex', 'a stray server: "Fix now" runs the watchdog', async c => {
+    test('Remote · Codex', 'a stray server: "Fix now" requires confirmation before running dedicated codex-remote-stop-stray helper', async c => {
         await c.show('heavy', 'codex');
         c.expectText(/Stray Codex server/); c.expectText(/Blocks phone access/);
-        await c.click(/^Fix now/);
-        await waitFor(() => /systemctl --user start codex-remote-control\.service/.test(actions()), 'the watchdog run');
+        const b = await c.click(/^Fix now/, 'arm Fix now');
+        eq(b.label, 'Stops unmanaged Codex server · click again', 'armed Fix now warning');
+        await sleep(300);
+        ok(!/codex-remote-stop-stray|codex-remote-control-watchdog|codex-remote-control\.service/.test(actions()), 'first click on Fix now executed nothing');
+        b.emit('clicked', 1);
+        await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*codex-remote-stop-stray/.test(actions()), 'dedicated codex-remote-stop-stray command');
+        ok(!/codex-remote-control-watchdog|codex-remote-control\.service/.test(actions()), 'Fix now must never invoke legacy watchdog or systemd unit');
     });
 
     test('Remote · Codex', 'watchdog timer off: "Turn on" enables it', async c => {
@@ -811,11 +934,15 @@ function defineTests(ext) {
         await waitFor(() => /systemctl --user enable --now codex-remote-control\.timer/.test(actions()), 'the enable command');
     });
 
-    test('Remote · Codex', 'a failed watchdog check shows its message and offers "Check again"', async c => {
+    test('Remote · Codex', 'a failed watchdog check shows its message and "Check again" performs read-only refresh', async c => {
         await c.show('heavy', 'codex');
         c.expectText(/Last check failed/);
         c.expectText(/stray app-server found; restarting service/);
-        ok(c.button(/^Check again/), 'Check again button');
+        const beforeRuns = runs();
+        await c.click(/^Check again/, 'Check again read-only refresh');
+        await waitFor(() => runs() > beforeRuns, 'read-only refresh started');
+        await c.idle();
+        eq(actions().trim(), '', 'Check again executes zero mutating systemd commands');
     });
 
     test('Remote · Codex', 'SSH down is flagged', async c => {
@@ -867,11 +994,19 @@ function defineTests(ext) {
         await waitFor(() => /systemctl --user restart antigravity-cli-daemon\.service/.test(actions()), 'the restart daemon command');
     });
 
-    test('Remote · Gemini', 'a link that is not https://antigravity.google.com is never offered on Gemini', async c => {
-        await c.show(custom('badlink-gemini', 'healthy', d => {
-            d.gemini.workers.daemon.link = 'https://claude.ai/code?environment=wrong';
-        }), 'gemini');
-        ok(!c.button(/Open dashboard in browser/), 'cross-host link shown');
+    test('Remote · Gemini', 'untrusted, cross-host, userinfo, or non-443 links are never offered on Gemini', async c => {
+        for (const bad of [
+            'https://claude.ai/code?environment=wrong',
+            'https://evil@antigravity.google.com',
+            'https://antigravity.google.com:8443/remote',
+            'https://antigravity.google.com/remote/env_OK?token=CANARY_QUERY',
+            'https://antigravity.google.com.evil.com',
+        ]) {
+            await c.show(custom('badlink-gemini', 'healthy', d => {
+                d.gemini.workers.daemon.link = bad;
+            }), 'gemini');
+            ok(!c.button(/Open dashboard in browser/), `bad link shown: ${bad}`);
+        }
     });
 
     // ---------------- fix buttons ----------------
@@ -901,19 +1036,22 @@ function defineTests(ext) {
     test('Fix buttons', 'other fix buttons are disabled while one runs', async c => {
         await c.show('fixes', 'codex');
         const fix = c.button(/^Fix now/);
-        fix.emit('clicked', 1);
+        fix.emit('clicked', 1); await sleep(60); fix.emit('clicked', 1);
         await waitFor(() => c.ind._actionBusy !== null, 'busy');
+        c.expectText(/Stopping stray Codex server…/, 'explicit footer busy text');
         const others = c.buttons(/^(Restart service|Check again)/);
         ok(others.length > 0 && others.every(b => !b.reactive), 'other buttons still clickable');
     });
 
-    test('Fix buttons', 'a failed fix shows the error in the footer and under its button', async c => {
+    test('Fix buttons', 'a failed fix redacts secrets and shows actionable error in footer and under its button', async c => {
         await c.show('fixes', 'codex');
-        write(`${SC}/action-fail`, '1');
-        await c.click(/^Fix now/);
+        write(`${SC}/action-fail`, 'simulated failure Bearer secret_tok_canary user@canary.example sk-secretcanary1234');
+        const fix = c.button(/^Fix now/);
+        fix.emit('clicked', 1); await sleep(60); fix.emit('clicked', 1);
         await waitFor(() => c.ind._actionBusy === null && c.ind._actionErr, 'the failure');
         ok(/failed/.test(c.ind._status.text), `footer: ${c.ind._status.text}`);
-        c.expectText(/simulated failure/, 'error under the button');
+        c.expectText(/simulated failure/, 'actionable failure preserved');
+        c.expectNoText(/secret_tok_canary|user@canary\.example|sk-secretcanary1234/, 'secrets scrubbed from UI error');
     });
 
     // ---------------- health summary and panel ----------------
@@ -1097,6 +1235,22 @@ function defineTests(ext) {
         ok(!/rex\.service/.test(actions()), 'stale Stop did not run on 1 click');
 
         // 2b) Aged open-menu zero-session snapshot (> 30 s) MUST require confirmation
+        await c.show('rex-zero');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        // 2c) R6-08: Unverified running Rex with 0 sessions & 0 panes MUST require 2-step confirmation for Stop & Restart
+        await c.show(custom('rex-zero-unv', 'rex-zero', d => { d.rex.observation = 'unverified'; }));
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(200);
+        clearActions();
+        await c.click(/^Stop$/, 'R6-08: arm Stop on unverified 0/0 Rex');
+        c.expectText(/Confirm stop/, 'R6-08: unverified 0/0 Rex Stop must arm');
+        c.expectText(/Status is unverified/, 'R6-08: unverified warning shown');
+        ok(!/rex\.service/.test(actions()), 'R6-08: unverified Stop ran nothing on 1 click');
+        await c.click(/^Restart$/, 'R6-08: arm Restart on unverified 0/0 Rex');
+        c.expectText(/Confirm restart/, 'R6-08: unverified 0/0 Rex Restart must arm');
+        ok(!/rex\.service/.test(actions()), 'R6-08: unverified Restart ran nothing on 1 click');
+
         await c.show('rex-zero');
         c.ind._rexToggle.emit('clicked', 1);
         await sleep(200);
@@ -1389,7 +1543,8 @@ function defineTests(ext) {
             c.expectText(/Status unverified/, 'dock shows Status unverified after missing-collector recheck');
             ok(!c.button(/^Start$/), 'stale Start button removed while unverified');
             ok(!/checking…/.test(c.ind._status.text), `footer must not stick on checking: ${c.ind._status.text}`);
-            ok(/Collector not found · Rex unverified/.test(c.ind._status.text), `footer reports unverified Rex: ${c.ind._status.text}`);
+            ok(/Collector missing · Rex unverified/.test(c.ind._status.text), `footer reports unverified Rex: ${c.ind._status.text}`);
+            ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), `Rex unverified footer must not ellipsize: ${c.ind._status.text}`);
         } finally {
             GLib.rename(`${HOME}/.local/bin/agent-usage.off`, `${HOME}/.local/bin/agent-usage`);
         }
@@ -1506,6 +1661,771 @@ function defineTests(ext) {
         c.ind._rexToggle.emit('clicked', 1);
         await sleep(200);
         ok(!c.button(/Sign in to Tailscale/), 'evil login_url rejected');
+
+        for (const badLogin of [
+            'https://evil@login.tailscale.com/a/123',
+            'https://login.tailscale.com:8443/a/123',
+            'https://login.tailscale.com/a/123\\evil',
+            'https://login.tailscale.com/a/123?next=evil',
+        ]) {
+            await c.show(custom('rex-badlogin2', 'rex-login', d => {
+                d.rex.tailscale.login_url = badLogin;
+            }));
+            c.ind._rexToggle.emit('clicked', 1);
+            await sleep(150);
+            ok(!c.button(/Sign in to Tailscale/), `bad login_url rejected: ${badLogin}`);
+        }
+    });
+
+    // ---------------- security & isolation regressions ----------------
+    test('Security', 'cross-account switch and signed-out tabs never leak previous plan, totals, or quota errors', async c => {
+        // 1) Signed-out Gemini with unrelated rate-limit error keeps login guidance
+        await c.show(custom('gemini-signedout-rl', 'apierror', d => {
+            d.gemini.account = {logged_in: false};
+        }), 'gemini');
+        c.expectText(/Signed out/);
+        c.expectText(/Log in to Antigravity to see your limits/, 'signed-out Gemini shows login hint');
+        c.expectNoText(/rate-limiting/, 'signed-out Gemini must never display rate-limit error');
+
+        // 2) Account A -> Account B with pending usage must not inherit Account A's Ultra plan or rings
+        await c.show('two', 'gemini');
+        c.expectText(/^Ultra$/m, 'Account A has Ultra');
+        const baseTwo = JSON.parse(readText(`${SC}/two.json`));
+        const f1 = JSON.parse(JSON.stringify(baseTwo));
+        f1.gemini.account = {logged_in: true, email: 'userB@example.com', auth_method: 'google'};
+        f1.gemini.usage = {plan: 'ultra', windows: [{label: '5-hour · Gemini', pct: 88, resets_at: nowS() + 3600}]};
+        f1.codex.account = {logged_in: false};
+        f1.codex.tokens = {today: 99000000, last_7_days: 500000000, lifetime: 2000000000};
+        f1.pending = ['gemini.usage', 'codex.tokens'];
+        const f2 = JSON.parse(JSON.stringify(f1));
+        f2.gemini.usage = {plan: 'pro', windows: [{label: '5-hour · Gemini', pct: 12, resets_at: nowS() + 3600}]};
+        f2.codex.tokens = null;
+        f2.pending = [];
+        write(`${SC}/acct-switch.stream`, `0.05 ${JSON.stringify(f1)}\n0.8 ${JSON.stringify(f2)}\n`);
+        c.close(); await c.idle();
+        scenario('acct-switch', 0.05);
+        c.tab('gemini'); c.open();
+        await waitFor(() => c.ind._pending.has('gemini.usage'), 'account B pending frame');
+        c.expectText(/userB@example\.com/, 'Account B email visible');
+        c.expectNoText(/^Ultra$/m, 'Account A plan must not leak onto Account B while usage pending');
+        c.expectNoText(/^88%$/m, 'Account A usage ring must not flash under Account B');
+        c.tab('codex'); await sleep(150);
+        c.expectNoText(/99\.0M|500\.0M|whole account/, 'Signed-out Codex must not display previous account totals');
+        await c.idle();
+    });
+
+    test('Security', 'click-time Claude occupancy confirmation guards stale/malformed 0/32 and allows verified 0/32', async c => {
+        // 1) Stale 0/32 (aged > 30 s) MUST require confirmation
+        await c.show(custom('claude-reconn-zero', 'fixes', d => {
+            d.claude.workers.server.capacity = '0/32';
+            d.claude.workers.server.sessions = [];
+        }));
+        c.ind._providerFetchedMono -= 40_000_000;
+        const staleBtn = await c.click(/^Restart anyway/, 'stale 0/32 restart');
+        eq(staleBtn.label, 'Status may be outdated · click again', 'stale 0/32 arms instead of executing');
+        await sleep(200);
+        ok(!/restart claude/.test(actions()), 'stale 0/32 ran nothing on first click');
+
+        // 2) Malformed capacity MUST require confirmation even if verification flags are set
+        await c.show(custom('claude-reconn-badcap', 'fixes', d => {
+            d.claude.workers.server.capacity = 'Capacity: 0/abc';
+            d.claude.workers.server.capacity_verified = true;
+            d.claude.workers.server.observation = 'verified';
+            d.claude.workers.server.connectivity_observation = 'verified';
+            d.claude.workers.server.occupancy_observation = 'verified';
+            d.claude.workers.server.sessions = [];
+        }));
+        const badCapBtn = await c.click(/^Restart anyway/, 'malformed capacity restart');
+        eq(badCapBtn.label, 'Ends its sessions · click again', 'malformed capacity arms');
+        await sleep(200);
+        ok(!/restart claude/.test(actions()), 'malformed capacity ran nothing on first click');
+
+        // 2b) Historical/unverified or missing occupancy verification on 0/32 MUST require confirmation (R2-02, R3-05, R5-04)
+        for (const [tag, patch] of [
+            ['missing-occ', srv => { srv.capacity_verified = true; delete srv.occupancy_observation; }],
+            ['null-occ', srv => { srv.capacity_verified = true; srv.occupancy_observation = null; }],
+            ['unverified-occ', srv => { srv.capacity_verified = true; srv.occupancy_observation = 'unverified'; }],
+            ['null-verified', srv => { srv.capacity_verified = null; srv.occupancy_observation = 'verified'; }],
+            ['string-verified', srv => { srv.capacity_verified = 'true'; srv.occupancy_observation = 'verified'; }],
+            ['false-verified', srv => { srv.capacity_verified = false; srv.occupancy_observation = 'verified'; }],
+        ]) {
+            clearActions();
+            await c.show(custom(`claude-reconn-${tag}`, 'fixes', d => {
+                d.claude.workers.server.capacity = '0/32';
+                d.claude.workers.server.observation = 'verified';
+                d.claude.workers.server.connectivity_observation = 'verified';
+                d.claude.workers.server.sessions = [];
+                patch(d.claude.workers.server);
+            }));
+            const btn = await c.click(/^Restart anyway/, `${tag} 0/32 restart`);
+            eq(btn.label, 'Capacity unverified · click again', `${tag}: 0/32 arms instead of executing`);
+            await sleep(150);
+            ok(!/restart claude/.test(actions()), `${tag}: ran nothing on first click`);
+        }
+
+        // 3) Fresh affirmatively verified 0/32 (capacity_verified: true, occupancy_observation: 'verified') allows one-click restart
+        clearActions();
+        await c.show(custom('claude-reconn-verified-zero', 'fixes', d => {
+            d.claude.workers.server.capacity = '0/32';
+            d.claude.workers.server.capacity_verified = true;
+            d.claude.workers.server.observation = 'verified';
+            d.claude.workers.server.connectivity_observation = 'verified';
+            d.claude.workers.server.occupancy_observation = 'verified';
+            d.claude.workers.server.sessions = [];
+        }));
+        await c.click(/^Restart anyway/, 'fresh verified 0/32 one-click restart');
+        await waitFor(() => /systemctl --user restart claude-remote-control\.service/.test(actions()), 'fresh verified 0/32 runs in one click');
+    });
+
+    test('Security', 'R3-03/R4-02: confirming Switch… cancels in-flight pre-switch stream, rejects stale runs, purges before Frame 1, and stays suppressed on failure', async c => {
+        await c.show('healthy', 'codex');
+        c.expectText(/user@example\.com/);
+        c.expectText(/^Plus$/m);
+        c.expectText(/^24\.5M$/m);
+
+        // R4-02: Trigger Switch… -> Confirm WHILE a slow pre-switch collector stream is actively running
+        // (WITHOUT manually cancelling the stream in the test!).
+        c.close(); await c.idle();
+        scenario('healthy', 1.8);
+        c.tab('codex'); c.open();
+        await waitFor(() => c.ind._streamHandle !== null, 'pre-switch slow collector stream active');
+        const preSwitchSeq = c.ind._runSeq;
+        await c.click(/^Switch…/, 'arm Codex switch during active stream');
+        await c.click(/^Confirm$/, 'confirm Codex switch during active stream');
+        await waitFor(() => !c.ind.menu.isOpen, 'menu closed after Confirm');
+        eq(c.ind._streamHandle, null, 'R4-02: beginAccountSwitch cancelled active pre-switch stream immediately');
+        eq(c.ind._switchPending.get('codex'), preSwitchSeq, 'R4-02: switch watermark recorded active generation');
+
+        // Even if a late frame from the pre-switch generation arrives, it MUST NOT restore Account A or clear _switchPending.
+        const staleAccountA = JSON.parse(readText(`${SC}/healthy.json`));
+        c.ind._accept(staleAccountA, 0.2, [], 'patch', preSwitchSeq);
+        ok(c.ind._switchPending.has('codex'), 'R4-02: pre-switch generation frame never clears _switchPending');
+        eq(c.model('codex').account.identity, null, 'R4-02: pre-switch generation frame never restores Account A identity');
+        eq(c.model('codex').account.loading, true, 'R4-02: pre-switch generation frame keeps account loading');
+        eq(c.model('codex').account.title, 'Checking account…', 'R4-02: pre-switch generation frame stays in Checking account…');
+        eq(c.model('codex').tokens, null, 'R4-02: pre-switch generation frame never restores Account A Codex tokens');
+
+        // R5-02: A strictly newer frame returning {logged_in: false, observation: 'unavailable'} MUST preserve _switchPending!
+        const unavailPost = JSON.parse(readText(`${SC}/healthy.json`));
+        unavailPost.codex.account = {logged_in: false, observation: 'unavailable'};
+        c.ind._accept(unavailPost, 0.2, [], 'patch', preSwitchSeq + 1);
+        ok(c.ind._switchPending.has('codex'), 'R5-02: unavailable post-switch identity preserves _switchPending');
+        eq(c.model('codex').account.unavailable, true, 'R5-02: unavailable post-switch identity renders unavailable');
+        eq(c.model('codex').tokens, null, 'R5-02: unavailable post-switch identity keeps Codex tokens purged');
+
+        // Reopen with FAILING collector immediately (zero manual stream cancel!): previous account MUST stay suppressed.
+        scenario('garbage', 0.1);
+        c.tab('codex');
+        c.open();
+        await c.idle(); await sleep(150);
+        c.expectText(/Account status unavailable/, 'after failed post-switch refresh: unavailable state shown');
+        c.expectNoText(/user@example\.com/, 'after failed refresh: previous email never restored');
+        c.expectNoText(/^Plus$/m, 'after failed refresh: previous plan never restored');
+        c.expectNoText(/^24\.5M$|^152\.0M$|^1\.84B$/m, 'after failed refresh: previous Codex totals never restored');
+        ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), 'R5-11: post-switch failure footer fits without truncation');
+
+        // Reopen with a slow collector (1.2 s) while still pending: inspect BEFORE Frame 1 arrives!
+        c.close(); await c.idle();
+        scenario('healthy', 1.2);
+        c.tab('codex');
+        c.open();
+        await sleep(120);
+        c.expectText(/Checking account…/, 'before Frame 1: calm Checking account… shown');
+        c.expectNoText(/user@example\.com/, 'before Frame 1: previous email purged');
+        c.expectNoText(/^Plus$/m, 'before Frame 1: previous plan purged');
+        c.expectNoText(/^11%$/m, 'before Frame 1: previous limits purged');
+        c.expectNoText(/^24\.5M$|^152\.0M$|^1\.84B$/m, 'before Frame 1: previous Codex account-wide tokens purged');
+        c.expectText(/Phone link connected/, 'before Frame 1: local Remote access preserved');
+        // Let the strictly newer post-switch run finish naturally and resolve _switchPending.
+        await c.idle(); await sleep(150);
+        ok(!c.ind._switchPending.has('codex'), 'R4-02: strictly newer live run resolves _switchPending');
+
+        // Claude switch preserves machine-local Tokens today while purging account-scoped fields.
+        await c.show('healthy', 'claude');
+        await c.click(/^Switch…/, 'arm Claude switch');
+        await c.click(/^Confirm$/, 'confirm Claude switch');
+        scenario('garbage', 0.1);
+        c.tab('claude'); c.open();
+        await c.idle(); await sleep(150);
+        c.expectNoText(/user@example\.com/, 'Claude post-switch failed refresh hides previous email');
+        c.expectNoText(/^24%$/m, 'Claude post-switch failed refresh hides previous limits');
+        c.expectText(/^182\.0M$/m, 'Claude post-switch preserves machine-local Tokens today');
+
+        // R6-05, R7-08, R8-08 & Neon R7-N2: Verify stale-OAuth fallback suppression FIRST, then end
+        // on the production-shaped Gemini API-key payload ({windows: [], credits: null}) so this test's
+        // saved screenshot captures the clean API-key notice ("Limits unavailable for API keys").
+        const apiKeyStaleScenario = custom('r6-05-gemini-apikey', 'healthy', d => {
+            d.gemini.account = {logged_in: true, email: null, auth_method: 'apikey', observation: 'verified'};
+            d.gemini.usage = {
+                error: 'Quota unavailable for API key',
+                stale: {plan: 'ultra', windows: [{label: '5-hour · Gemini', pct: 80}], fetched_at: nowS() - 60},
+            };
+        });
+        await c.show(apiKeyStaleScenario, 'gemini');
+        ok(!c.button(/^Switch…/), 'R6-05: API-key stale payload hides OAuth Switch…');
+        c.expectNoText(/^Ultra$/m, 'R6-05: API-key auth suppresses stale OAuth plan');
+        c.expectNoText(/^80%$/m, 'R6-05: API-key auth suppresses stale OAuth quota windows');
+
+        // Production Gemini API-key switch: resolves _switchPending cleanly on first live post-switch run.
+        await c.show('healthy', 'gemini');
+        const apiKeyProdScenario = custom('r7-08-gemini-apikey-prod', 'healthy', d => {
+            d.gemini.account = {logged_in: true, email: null, auth_method: 'apikey', observation: 'verified'};
+            d.gemini.usage = {windows: [], credits: null};
+        });
+        await c.click(/^Switch…/, 'arm Gemini switch for API-key test');
+        await c.click(/^Confirm$/, 'confirm Gemini switch for API-key test');
+        await waitFor(() => !c.ind.menu.isOpen, 'menu closed after Gemini Confirm');
+        scenario(apiKeyProdScenario, 0.05);
+        c.tab('gemini'); c.open();
+        await c.idle(); await sleep(120);
+        ok(!c.ind._switchPending.has('gemini'), 'R6-05: verified API-key post-switch live run clears _switchPending immediately');
+        c.expectNoText(/Checking account…/, 'R6-05: API-key auth does not stall in Checking account…');
+        ok(!c.button(/^Switch…/), 'R6-05: API-key auth hides OAuth Switch… button');
+        c.expectText(/^API key$/m, 'R7-08: API-key title rendered');
+        c.expectText(/^Environment key$/m, 'R7-08: non-duplicate API-key subtitle rendered');
+        c.expectText(/Limits unavailable for API keys/, 'R7-08: explicit API-key quota notice rendered for production payload');
+        c.expectText(/Quota windows are only reported for Google account logins\./, 'R8-08: Gemini API-key quota explanation rendered');
+        c.expectNoText(/No active limit windows/, 'R7-08: never mislabels API-key mode as No active limit windows');
+    });
+
+    test('Security', 'R3-01: missing codex-remote-stop-stray disables Fix now even if legacy watchdog exists', async c => {
+        const helper = `${HOME}/.local/bin/codex-remote-stop-stray`;
+        const legacy = `${HOME}/.local/bin/codex-remote-control-watchdog`;
+        const backup = `${HOME}/.local/bin/codex-remote-stop-stray.bak`;
+        GLib.rename(helper, backup);
+        write(legacy, '#!/bin/sh\necho LEGACY_CALLED >> "$HOME/scenarios/actions.log"\nexit 0\n');
+        GLib.chmod(legacy, 0o755);
+        try {
+            await c.show('heavy', 'codex');
+            ok(!c.button(/^Fix now/), 'Fix now absent when dedicated helper is missing');
+            c.expectText(/Run \.\/install\.sh to enable safe stray cleanup/, 'install.sh hint shown when helper absent');
+            ok(!/LEGACY_CALLED/.test(actions()), 'legacy watchdog never invoked');
+        } finally {
+            GLib.rename(backup, helper);
+            if (exists(legacy))
+                GLib.unlink(legacy);
+        }
+        await c.show('heavy', 'codex');
+        ok(c.button(/^Fix now/) !== null, 'Fix now restored once dedicated helper is installed');
+    });
+
+    test('Security', 'unknown/unverified Claude/Gemini daemons and all-pending Codex workers suppress repairs and false healthy banners', async c => {
+        // R3-04: Active Claude with null state & observation=unverified never offers Restart anyway
+        await c.show(custom('claude-null-unv', 'healthy', d => {
+            d.claude.workers.server = {
+                service_active: true, since: nowS() - 300, state: null, capacity: null,
+                capacity_verified: false, link: null, sessions: [], observation: 'unverified',
+            };
+        }), 'claude');
+        c.expectText(/Status unknown/, 'active Claude null/unverified shows Status unknown');
+        ok(!c.button(/Restart/), 'active Claude null/unverified offers no Restart anyway button');
+
+        // R4-04: Active Connected + observation=unverified MUST NOT render "Remote access healthy"
+        await c.show(custom('claude-conn-unv', 'healthy', d => {
+            d.claude.workers.server = {
+                service_active: true, since: nowS() - 300, state: 'Connected', capacity: '0/32',
+                capacity_verified: false, link: null, sessions: [], observation: 'unverified',
+            };
+        }), 'claude');
+        c.expectText(/Unknown/, 'R4-04: Claude Connected+unverified renders Unknown chip');
+        c.expectNoText(/Remote access healthy/, 'R4-04: Claude Connected+unverified never claims Remote access healthy');
+
+        // R5-03: Missing observation on stopped or active service NEVER emits Start or Remote access healthy;
+        // real collector watchdog timer_state: "reloading" renders calm Reloading…!
+        await c.show(custom('claude-no-obs-down', 'healthy', d => {
+            d.claude.workers.server = {service_active: false, state: null, sessions: []};
+        }), 'claude');
+        c.expectText(/Unknown/, 'R5-03: Claude service_active:false without observation renders Unknown');
+        ok(!c.button(/Start server/), 'R5-03: missing observation on stopped Claude offers no Start server');
+
+        await c.show(custom('codex-wd-timer-reloading', 'healthy', d => {
+            d.codex.workers.watchdog = {timer_active: null, timer_state: 'reloading', observation: 'unverified'};
+        }), 'codex');
+        c.expectText(/Reloading…/, 'R5-03: real collector watchdog timer_state=reloading renders calm Reloading…');
+        ok(!c.button(/Turn on/), 'R5-03: watchdog timer_state=reloading offers no Turn on button');
+
+        // R7-04: Unavailable process scans for Claude & Gemini sessions render Unknown + warning (NEVER None / healthy).
+        await c.show(custom('claude-sessions-unavail', 'healthy', d => {
+            d.claude.workers.sessions = {total: 0, connected: 0, not_connected: [], observation: 'unavailable'};
+        }), 'claude');
+        c.expectText(/Session status unavailable/, 'R7-04: Claude unavailable sessions renders Session status unavailable');
+        c.expectNoText(/No interactive sessions open/, 'R7-04: Claude unavailable sessions never claims No interactive sessions open');
+        c.expectNoText(/Remote access healthy/, 'R7-04: Claude unavailable sessions never claims Remote access healthy');
+
+        await c.show(custom('gemini-sessions-unavail', 'healthy', d => {
+            d.gemini.workers.sessions = {total: 0, connected: 0, observation: 'unavailable'};
+        }), 'gemini');
+        c.expectText(/Session status unavailable/, 'R7-04: Gemini unavailable sessions renders Session status unavailable');
+        c.expectNoText(/Remote access healthy/, 'R7-04: Gemini unavailable sessions never claims Remote access healthy');
+
+        // R7-05: Two-frame Codex stopped process discovery + pending relay -> NO Start service -> connected relay -> Unknown.
+        const rf1 = JSON.parse(readText(`${SC}/healthy.json`));
+        rf1.codex.workers.service = {running: false, observation: 'verified', relay: null};
+        rf1.pending = ['codex.relay'];
+        const rf2 = JSON.parse(readText(`${SC}/healthy.json`));
+        rf2.codex.workers.service = {running: false, observation: 'verified', relay: {status: 'connected', connected: true, observation: 'verified'}};
+        rf2.pending = [];
+        write(`${SC}/r7-05-relay-pending.stream`, `0.05 ${JSON.stringify(rf1)}\n0.5 ${JSON.stringify(rf2)}\n`);
+        c.close(); await c.idle();
+        scenario('r7-05-relay-pending', 0.05);
+        c.tab('codex'); c.open();
+        await waitFor(() => c.ind._pending.has('codex.relay'), 'R7-05 Frame 1 pending relay');
+        ok(!c.button(/^Start service/), 'R7-05 Frame 1: stopped Codex with pending relay offers NO Start service');
+        await c.idle(); await sleep(100);
+        c.expectText(/Service status inconsistent/, 'R7-05 Frame 2: connected relay renders inconsistent Unknown');
+        ok(!c.button(/^Start service/), 'R7-05 Frame 2: contradictory stopped+connected offers NO Start service');
+
+        // R8-05: Early stream termination with pending codex.relay AND explicit unavailable relay both suppress Start service.
+        write(`${SC}/r8-05-relay-early-die.stream`, `0.05 ${JSON.stringify(rf1)}\n`);
+        c.close(); await c.idle();
+        scenario('r8-05-relay-early-die', 0.05);
+        c.tab('codex'); c.open();
+        await c.idle(); await sleep(120);
+        c.expectText(/Relay status unavailable/, 'R8-05: early-terminated relay renders Relay status unavailable');
+        ok(!c.button(/^Start service/), 'R8-05: early-terminated relay suppresses Start service');
+
+        await c.show(custom('r8-05-relay-unavail', 'healthy', d => {
+            d.codex.workers.service = {running: false, observation: 'verified', relay: {status: 'unavailable', observation: 'unavailable'}};
+        }), 'codex');
+        c.expectText(/Relay status unavailable/, 'R8-05: unavailable relay renders Relay status unavailable');
+        ok(!c.button(/^Start service/), 'R8-05: unavailable relay suppresses Start service');
+
+        // R4-04: Transitional activating state stays calm with NO Start button
+        await c.show(custom('claude-activating', 'healthy', d => {
+            d.claude.workers.server = {
+                service_active: false, service_state: 'activating', since: null, state: null,
+                capacity: null, capacity_verified: false, link: null, sessions: [],
+            };
+        }), 'claude');
+        c.expectText(/Starting…/, 'R4-04: transitional activating renders Starting…');
+        c.expectText(/Checking remote access…/, 'R4-04: transitional activating banner is calm Checking remote access…');
+        ok(!c.button(/Start server/), 'R4-04: transitional activating offers no Start server button');
+
+        // R4-05 / Neon R4-01: Real collector Claude Reconnecting (connectivity verified, occupancy unverified)
+        // preserves 2-step Restart anyway button while guarding against accidental 1-click restart!
+        clearActions();
+        await c.show(custom('claude-real-reconn', 'healthy', d => {
+            d.claude.workers.server = {
+                service_active: true, service_state: 'active', since: nowS() - 300, state: 'Reconnecting',
+                capacity: '0/32', capacity_verified: false, link: null, sessions: [],
+                observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'unverified',
+            };
+        }), 'claude');
+        const realReconnBtn = await c.click(/^Restart anyway/, 'R4-05: real collector Claude Reconnecting exposes Restart anyway');
+        eq(realReconnBtn.label, 'Capacity unverified · click again', 'R4-05: first click arms 2-step confirmation');
+        await sleep(150);
+        ok(!/restart claude/.test(actions()), 'R4-05: first click executes nothing');
+        await c.click(/Capacity unverified · click again/, 'R4-05: second click executes restart');
+        await waitFor(() => /systemctl --user restart claude-remote-control\.service/.test(actions()),
+            'R4-05: second click restarts Claude server');
+
+        // R12-05 & R13-04: Connected Claude server with capacity_verified=false NEVER renders "Connected · 0/32 sessions"
+        // AND suppresses the clickable claude.ai/code session link when occupancy/capacity is unverified.
+        await c.show(custom('claude-conn-unv-cap', 'healthy', d => {
+            d.claude.workers.server = {
+                service_active: true, since: nowS() - 300, state: 'Connected',
+                capacity: '0/32', capacity_verified: false, link: 'https://claude.ai/code?environment=env_UNV', sessions: [],
+                observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'unverified',
+            };
+        }), 'claude');
+        c.expectText(/Connected · Capacity unverified/, 'R12-05: Connected Claude with unverified capacity shows Capacity unverified');
+        c.expectNoText(/0\/32 sessions/, 'R12-05: Connected Claude with unverified capacity never shows 0/32 sessions');
+        ok(!c.button(/Open environment in browser/), 'R13-04: unverified Claude occupancy suppresses Open environment button');
+
+        // R11-05: Defense-in-depth redaction on Gemini daemon instance_name
+        await c.show(custom('gemini-inst-redact', 'healthy', d => {
+            d.gemini.workers.daemon = {
+                service_active: true, since: nowS() - 300, state: 'Connected',
+                instance_name: 'lab token=CANARY_HOST', link: 'https://antigravity.google.com',
+                observation: 'verified',
+            };
+        }), 'gemini');
+        c.expectText(/Connected · lab token=\[redacted\]/, 'R11-05: Gemini instance_name credential redacted');
+        c.expectNoText(/CANARY_HOST/, 'R11-05: Gemini instance_name never leaks canary');
+
+        // R2-CODE-1 & R2-13: Real collector Gemini Unknown/unverified payload
+        await c.show(custom('gemini-unknown-unv', 'healthy', d => {
+            d.gemini.workers.daemon = {
+                service_active: true, since: nowS() - 300, state: 'Unknown', instance_name: 'devbox',
+                link: 'https://antigravity.google.com', drops_today: null, observation: 'unverified', journal_ok: true,
+            };
+        }), 'gemini');
+        c.expectText(/Status unknown · devbox/, 'Gemini Unknown/unverified renders clean status');
+        c.expectNoText(/Unknown…/, 'Gemini Unknown/unverified must not append ellipsis');
+        ok(!c.button(/Restart/), 'Gemini Unknown/unverified offers no restart button');
+
+        // R2-CODE-2, R2-13 & R3-04: Frame 1 all-pending Codex workers render Checking… and calm Checking remote access… banner
+        const f1 = JSON.parse(readText(`${SC}/healthy.json`));
+        f1.codex.workers.service = {running: null, since: null, relay: null, observation: 'pending'};
+        f1.codex.workers.watchdog = {timer_active: null, observation: 'pending'};
+        f1.codex.workers.ssh = {active: null, observation: 'pending'};
+        f1.pending = ['codex.service', 'codex.relay', 'codex.watchdog', 'codex.ssh'];
+        const f2 = JSON.parse(readText(`${SC}/healthy.json`));
+        f2.pending = [];
+        write(`${SC}/pending-workers.stream`, `0.05 ${JSON.stringify(f1)}\n0.9 ${JSON.stringify(f2)}\n`);
+        c.close(); await c.idle();
+        scenario('pending-workers', 0.05);
+        c.tab('codex'); c.open();
+        await waitFor(() => c.ind._pending.has('codex.service'), 'all-pending codex frame');
+        c.expectText(/Checking remote access…/, 'R3-04: all-pending Codex shows calm Checking remote access… banner');
+        c.expectNoText(/Remote access healthy/, 'R3-04: all-pending Codex must never claim Remote access healthy');
+        ok(!c.button(/Restart service/), 'pending Codex service offers no premature Restart service button');
+        ok(!c.button(/Turn on/), 'pending Codex watchdog offers no premature Turn on button');
+        await c.idle();
+    });
+
+    test('Security', 'hung actions time out cleanly, kill parent + descendants, skip step 2, and redact all credential canaries', async c => {
+        await c.show('healthy');
+        const origTimeout = c.ind._actionTimeoutMs;
+        c.ind._actionTimeoutMs = 900;
+        const step2Marker = `${SC}/step2-ran`;
+        const descPidFile = `${SC}/desc-pid`;
+        if (exists(step2Marker))
+            GLib.unlink(step2Marker);
+        if (exists(descPidFile))
+            GLib.unlink(descPidFile);
+        try {
+            // 1) Hung multi-step action with sleeping descendant: kills BOTH parent and descendant, skips step 2 (R3-09)
+            c.ind._runAction({
+                id: 'test-hang', label: 'Repair test', busy: 'Running repair…',
+                steps: [
+                    ['sh', '-c', `sleep 30 & echo $! > ${descPidFile}; sleep 30`],
+                    ['sh', '-c', `touch ${step2Marker}`],
+                ],
+                done: 'Done', recheckMs: 60_000,
+            });
+            await waitFor(() => c.ind._actionProc !== null && exists(descPidFile) && readText(descPidFile).trim().length > 0, 'hung action + descendant spawned');
+            const pid = c.ind._actionProc.get_identifier();
+            const descPid = readText(descPidFile).trim();
+            ok(pid && exists(`/proc/${pid}`), 'hung action parent alive');
+            ok(descPid && exists(`/proc/${descPid}`), 'hung action descendant alive before timeout');
+            c.expectText(/Running repair…/, 'explicit busy string shown');
+            await waitFor(() => c.ind._actionBusy === null, 'hung action timed out', 4000);
+            await sleep(400);
+            ok(!pid || !exists(`/proc/${pid}`), 'hung action parent process killed');
+            ok(!exists(`/proc/${descPid}`), 'R3-09: hung action descendant process killed');
+            ok(!exists(step2Marker), 'step 2 never ran after step 1 timeout');
+            ok(/timed out · unverified/.test(c.ind._status.text), `timeout footer: ${c.ind._status.text}`);
+            if (c.ind._recheckId) { GLib.source_remove(c.ind._recheckId); c.ind._recheckId = 0; }
+
+            // 2) Child exits while grandchild holds stderr open: finishes promptly without waiting for timeout
+            c.ind._actionTimeoutMs = 6000;
+            const t0 = Date.now();
+            c.ind._runAction({
+                id: 'test-inherited-stderr', label: 'Inherited test', busy: 'Checking…',
+                argv: ['sh', '-c', '(sleep 8) >&2 & echo child-ok >&2; exit 0'],
+                done: 'Inherited done', recheckMs: 60_000,
+            });
+            await waitFor(() => c.ind._actionBusy === null, 'inherited stderr action exits promptly', 2500);
+            ok(Date.now() - t0 < 2200, `inherited stderr finished fast (${Date.now() - t0} ms)`);
+            if (c.ind._recheckId) { GLib.source_remove(c.ind._recheckId); c.ind._recheckId = 0; }
+
+            // 3) Full ActionRunner -> _actionErr -> rendered worker-row au-action-error path (R3-02, R4-01, R5-01)
+            // Switch to `fixes` so id 'claude-restart' renders its visible .au-action-error label on screen!
+            await c.show('fixes', 'claude');
+            const renderedActionErrorText = () => {
+                const found = [];
+                walk(c.menu(), a => {
+                    if (a instanceof St.Label && a.mapped && a.has_style_class_name('au-action-error'))
+                        found.push(a.text);
+                });
+                return found.join('\n');
+            };
+            c.ind._runAction({
+                id: 'claude-restart', label: 'Excess stderr', busy: 'Running…',
+                argv: ['sh', '-c', 'head -c 200000 /dev/zero | tr "\\0" "x" >&2; echo "" >&2; echo "Bearer big_secret_99 failed" >&2; exit 1'],
+                done: 'Done', recheckMs: 60_000,
+            });
+            await waitFor(() => c.ind._actionBusy === null, 'excess stderr action exits', 4000);
+            ok(c.ind._actionErr && c.ind._actionErr.text.length <= 160, 'stderr clipped <= 160 chars');
+            ok(!c.ind._actionErr.text.includes('big_secret_99'), 'canary scrubbed from excess stderr');
+
+            // R5-01: JSON password crossing the exact 16 KiB capture boundary through ActionRunner -> au-action-error!
+            c.ind._runAction({
+                id: 'claude-restart', label: '16KiB boundary', busy: 'Running…',
+                argv: ['sh', '-c',
+                    'python3 -c \'import sys; sys.stderr.write("x"*16370 + "\\"password\\":\\"CANARY_16K_BOUNDARY_SECRET\\"\\n")\'; exit 1'],
+                done: 'Done', recheckMs: 60_000,
+            });
+            await waitFor(() => c.ind._actionBusy === null, '16 KiB boundary action exits', 4000);
+            const rowErr16k = renderedActionErrorText();
+            ok(rowErr16k.length > 0, 'R5-01: 16 KiB failure renders visible .au-action-error row label');
+            eq(c.ind._actionErr.text, 'Command failed (output truncated).', 'R6-01: 16 KiB sensitive truncation returns exact generic message');
+            ok(!c.ind._actionErr.text.includes('CANARY_16K') && !rowErr16k.includes('CANARY_16K'),
+                `R5-01: 16 KiB crossing password never leaks in _actionErr or rendered label (${rowErr16k})`);
+
+            // R12-02: Real ActionRunner subprocess stderr carrying raw 8-bit 0x9B CSI byte (decodeUntrustedBytes -> redactError -> .au-action-error).
+            c.ind._runAction({
+                id: 'claude-restart', label: 'Raw 0x9B C1', busy: 'Running…',
+                argv: ['sh', '-c',
+                    'python3 -c \'import sys; sys.stderr.buffer.write(b"raw9b \\x9b31msk-ant-api99123456\\x9b0m\\n")\'; exit 1'],
+                done: 'Done', recheckMs: 60_000,
+            });
+            await waitFor(() => c.ind._actionBusy === null, 'raw 0x9B action exits', 4000);
+            const rowErr9b = renderedActionErrorText();
+            ok(rowErr9b.includes('raw9b') && c.ind._actionErr.text.includes('raw9b'),
+                `R12-02: raw 0x9B rendered error keeps marker (${rowErr9b})`);
+            ok(!c.ind._actionErr.text.includes('sk-ant-api99123456') && !rowErr9b.includes('sk-ant-api99123456'),
+                `R12-02: raw 0x9B CSI sk- token never leaks (${rowErr9b})`);
+
+            // R12-13 & R13-01..R19-05: Drive rendered action-error verification directly from shared verify/redaction-corpus.json
+            // covering ALL 164/164 corpus canaries (c01-c164) through _actionErr -> real .au-action-error St.Label!
+            const {redactError} = await import('./lib/format.js');
+            const corpusPath = `${SC}/redaction-corpus.json`;
+            ok(exists(corpusPath), `R12-13: shared redaction corpus staged at ${corpusPath}`);
+            const corpus = JSON.parse(readText(corpusPath));
+            ok(Array.isArray(corpus.canaries) && corpus.canaries.length >= 164,
+                `R12-13: expected >= 164 shared corpus canaries, got ${corpus.canaries?.length}`);
+            for (const entry of corpus.canaries) {
+                const redacted = redactError(entry.input, 160);
+                c.ind._actionErr = {id: 'claude-restart', text: redacted || 'The command failed.'};
+                c.ind._render('patch');
+                ok(c.ind._actionErr.text.length <= 160, `R12-13 [${entry.name}]: clipped <= 160 chars`);
+                const rowErr = renderedActionErrorText();
+                ok(rowErr.length > 0, `R12-13 [${entry.name}]: rendered .au-action-error visible`);
+                const screenText = c.text();
+                for (const m of entry.must_contain ?? []) {
+                    ok(c.ind._actionErr.text.includes(m), `R12-13 [${entry.name}]: marker ${m} missing in _actionErr (${c.ind._actionErr.text})`);
+                    ok(rowErr.includes(m), `R12-13 [${entry.name}]: marker ${m} missing in .au-action-error (${rowErr})`);
+                }
+                for (const f of entry.forbidden ?? []) {
+                    ok(!c.ind._actionErr.text.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked in _actionErr`);
+                    ok(!rowErr.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked in .au-action-error`);
+                    ok(!screenText.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked on screen`);
+                }
+            }
+
+            // 4) R4-08 & R5-08: Missing trusted setsid OR kill fails closed and spawns zero unprotected child processes.
+            const noSetsidMarker = `${SC}/r408-nosetsid-ran`;
+            if (exists(noSetsidMarker))
+                GLib.unlink(noSetsidMarker);
+            const origResolve = c.ind._actionRunner._resolveSetsid;
+            const origKill = c.ind._actionRunner._resolveKill;
+            c.ind._actionRunner._resolveSetsid = () => null;
+            try {
+                c.ind._runAction({
+                    id: 'test-no-setsid', label: 'No setsid test', busy: 'Running…',
+                    argv: ['sh', '-c', `touch ${noSetsidMarker}`],
+                    done: 'Done', recheckMs: 60_000,
+                });
+                await waitFor(() => c.ind._actionBusy === null, 'missing-setsid action completes immediately', 2000);
+                ok(/setsid process-group launcher unavailable/.test(c.ind._actionErr?.text ?? ''),
+                    `R4-08: missing setsid reports explicit error (${c.ind._actionErr?.text})`);
+                ok(!exists(noSetsidMarker), 'R4-08: missing setsid never executed child command');
+
+                c.ind._actionRunner._resolveSetsid = origResolve;
+                c.ind._actionRunner._resolveKill = () => null;
+                c.ind._runAction({
+                    id: 'test-no-kill', label: 'No kill test', busy: 'Running…',
+                    argv: ['sh', '-c', `touch ${noSetsidMarker}`],
+                    done: 'Done', recheckMs: 60_000,
+                });
+                await waitFor(() => c.ind._actionBusy === null, 'missing-kill action completes immediately', 2000);
+                ok(/trusted kill utility unavailable/.test(c.ind._actionErr?.text ?? ''),
+                    `R5-08: missing trusted kill reports explicit error (${c.ind._actionErr?.text})`);
+                ok(!exists(noSetsidMarker), 'R5-08: missing trusted kill never executed child command');
+            } finally {
+                c.ind._actionRunner._resolveSetsid = origResolve;
+                c.ind._actionRunner._resolveKill = origKill;
+                if (exists(noSetsidMarker))
+                    GLib.unlink(noSetsidMarker);
+            }
+        } finally {
+            c.ind._actionTimeoutMs = origTimeout;
+            if (exists(descPidFile))
+                GLib.unlink(descPidFile);
+        }
+    });
+
+    test('Security', 'oversized > 1 MiB NDJSON lines are rejected before decoding and next refresh recovers', async c => {
+        await c.show('healthy');
+        const huge = `${'{"pad":"'}${'a'.repeat(1_200_000)}${'"}\n'}`;
+        write(`${SC}/oversized.json`, huge);
+        await c.show('oversized');
+        ok(c.ind._lastError !== null, 'oversized frame rejected');
+        ok(/Could not read usage data/.test(c.ind._lastError?.title ?? ''), 'oversized error title recorded');
+        c.expectText(/Refresh failed · saved/, 'R5-11: compact error reported on oversized frame');
+        ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), 'R5-11: oversized frame footer not ellipsized');
+        await c.show('two');
+        ok(!c.ind._lastError, 'normal refresh recovers cleanly after oversized frame');
+        c.expectText(/^38%$/m, 'recovered fresh data rendered');
+    });
+
+    // ---------------- layout, visual geometry & scrollbar clearance ----------------
+    test('Layout', 'no ellipsized actionable labels, centered chips, 6-window clearance, and scrollbar clearance on 768p/2x', async c => {
+        // 1) Centered chips & non-ellipsized banner/details on heavy & many
+        await c.show('heavy');
+        const checkUnclipped = tag => {
+            walk(c.menu(), a => {
+                if (a instanceof St.Label && a.mapped &&
+                    (a.has_style_class_name('au-banner-text') || a.has_style_class_name('au-row-detail') ||
+                     a.has_style_class_name('au-row-hint'))) {
+                    ok(!a.clutter_text.get_layout().is_ellipsized(), `${tag}: ellipsized ${a.style_class}: ${a.text}`);
+                }
+            });
+        };
+        checkUnclipped('heavy');
+
+        let checkedChips = 0;
+        walk(c.menu(), a => {
+            if (a.mapped && a.has_style_class_name?.('au-chip')) {
+                const inner = a.get_children()[0];
+                if (inner && inner.mapped) {
+                    const [cx] = a.get_transformed_position();
+                    const [cw] = a.get_transformed_size();
+                    const [ix] = inner.get_transformed_position();
+                    const [iw] = inner.get_transformed_size();
+                    const leftGap = ix - cx;
+                    const rightGap = (cx + cw) - (ix + iw);
+                    ok(Math.abs(leftGap - rightGap) <= 4, `chip not centered (left=${leftGap.toFixed(1)}, right=${rightGap.toFixed(1)})`);
+                    checkedChips++;
+                }
+            }
+        });
+        ok(checkedChips >= 2, `checked ${checkedChips} chips`);
+
+        // 2) Six-window 3-column clearance >= 6 px and unwrapped banner/labels
+        await c.show('many');
+        checkUnclipped('many');
+        walk(c.menu(), a => {
+            if (a instanceof St.Label && a.mapped &&
+                (a.has_style_class_name('au-gauge-label-sm') || a.has_style_class_name('au-gauge-model-sm')))
+                ok(!a.clutter_text.get_layout().is_ellipsized(), `6-window gauge label ellipsized: ${a.text}`);
+        });
+        const resetLabels = [];
+        walk(c.menu(), a => {
+            if (a instanceof St.Label && a.mapped && a.has_style_class_name('au-gauge-reset-sm')) {
+                const [lx, ly] = a.get_transformed_position();
+                const [lw] = a.get_transformed_size();
+                resetLabels.push({x: lx, y: ly, w: lw, text: a.text});
+            }
+        });
+        ok(resetLabels.length === 6, `expected 6 reset labels, got ${resetLabels.length}`);
+        for (let aIdx = 0; aIdx < resetLabels.length; aIdx++) {
+            for (let bIdx = aIdx + 1; bIdx < resetLabels.length; bIdx++) {
+                const r1 = resetLabels[aIdx], r2 = resetLabels[bIdx];
+                if (Math.abs(r1.y - r2.y) < 12) {
+                    const [left, right] = r1.x < r2.x ? [r1, r2] : [r2, r1];
+                    const gap = right.x - (left.x + left.w);
+                    ok(gap >= 6, `cramped 3-col labels "${left.text}" & "${right.text}": gap=${gap.toFixed(1)}px`);
+                }
+            }
+        }
+
+        // 2b) R6-10: Four-window Codex view renders complete gpt-5-codex-mini captions without ellipsis at 1x, 768p & 2x HiDPI!
+        c.tab('codex'); await sleep(200);
+        c.ind._fitViewport(); await sleep(100);
+        let miniCount = 0;
+        const [mvx] = c.ind._viewport.get_transformed_position();
+        const [mvw] = c.ind._viewport.get_transformed_size();
+        walk(c.menu(), a => {
+            if (a instanceof St.Label && a.mapped &&
+                (a.has_style_class_name('au-gauge-label-sm') || a.has_style_class_name('au-gauge-model-sm'))) {
+                ok(!a.clutter_text.get_layout().is_ellipsized(), `R6-10: 4-window Codex gauge caption ellipsized: ${a.text}`);
+                const [lx] = a.get_transformed_position();
+                const [lw] = a.get_transformed_size();
+                ok(lx >= mvx - 1 && (lx + lw) <= (mvx + mvw + 1),
+                    `R6-10: Codex caption "${a.text}" overflows viewport ([${lx.toFixed(1)}, ${(lx + lw).toFixed(1)}])`);
+                if (a.text === 'gpt-5-codex-mini')
+                    miniCount++;
+            }
+        });
+        eq(miniCount, 2, `R6-10: expected 2 complete "gpt-5-codex-mini" model captions, got ${miniCount}`);
+
+        // 3) Whenever the viewport actually scrolls (including wrapped heavy Codex & expanded Rex),
+        // .au-viewport-scroll MUST be set and Switch… MUST keep >= 10 * scale px right clearance.
+        const checkScrollClearance = async tag => {
+            c.ind._fitViewport();
+            await sleep(150);
+            const vadj = c.ind._viewport.vadjustment ?? c.ind._viewport.get_vscroll_bar?.()?.adjustment ?? null;
+            const actuallyScrolls = Boolean(vadj && vadj.page_size > 0 && vadj.upper > vadj.page_size + 1);
+            if (actuallyScrolls) {
+                ok(c.ind._viewport.has_style_class_name('au-viewport-scroll'),
+                    `${tag}: viewport scrolls (upper=${vadj.upper.toFixed(1)} > page=${vadj.page_size.toFixed(1)}) without .au-viewport-scroll`);
+            }
+            if (c.ind._viewport.has_style_class_name('au-viewport-scroll')) {
+                const swBtn = c.button(/^Switch…/);
+                ok(swBtn, `${tag}: Switch button visible`);
+                const [vx] = c.ind._viewport.get_transformed_position();
+                const [vw] = c.ind._viewport.get_transformed_size();
+                const [bx] = swBtn.get_transformed_position();
+                const [bw] = swBtn.get_transformed_size();
+                const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+                const clearance = (vx + vw) - (bx + bw);
+                ok(clearance >= 10 * scale, `${tag}: Switch… right clearance ${clearance.toFixed(1)}px (< ${10 * scale}px scrollbar width)`);
+            }
+        };
+
+        await c.show('heavy', 'codex');
+        await checkScrollClearance('heavy-codex');
+
+        await c.show('rex-running');
+        c.ind._rexToggle.emit('clicked', 1);
+        await sleep(250);
+        await checkScrollClearance('rex-expanded');
+    });
+
+    // ---------------- keyboard, focus restoration & ARIA ----------------
+    test('Keyboard', 'arrow-key tabs, Escape disarms before close, tab-switch disarms, focus restores, and ARIA roles', async c => {
+        await c.show('healthy');
+        // ARIA roles and accessible names
+        eq(c.ind._tabs.accessible_role, Atk.Role.PAGE_TAB_LIST, 'tab list ARIA role');
+        eq(c.ind._tabButtons.claude.accessible_role, Atk.Role.PAGE_TAB, 'tab ARIA role');
+        ok(c.ind.accessible_name.startsWith('AI Tracker'), `panel accessible_name: ${c.ind.accessible_name}`);
+        let ringWithAcc = 0;
+        walk(c.menu(), a => {
+            if (a.mapped && a.has_style_class_name?.('au-ring-stack') && /24% used/.test(a.accessible_name ?? ''))
+                ringWithAcc++;
+        });
+        ok(ringWithAcc >= 1, 'rings expose descriptive accessible_name');
+        ok(c.button(/Open environment in browser/)?.accessible_name === 'Open environment in browser', 'browser link accessible_name');
+
+        // Real virtual keyboard events through Clutter's seat (GNOME Shell 50/51 ClutterBackend API)
+        const seat = global.stage.get_context().get_backend().get_default_seat();
+        const kb = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        const pressKey = async sym => {
+            kb.notify_keyval(GLib.get_monotonic_time(), sym, Clutter.KeyState.PRESSED);
+            await sleep(30);
+            kb.notify_keyval(GLib.get_monotonic_time(), sym, Clutter.KeyState.RELEASED);
+            await sleep(150);
+        };
+        c.ind._tabButtons.claude.grab_key_focus();
+        await sleep(60);
+        await pressKey(Clutter.KEY_Right);
+        eq(c.ind._tab, 'codex', 'KEY_Right switches Claude -> Codex');
+        await pressKey(Clutter.KEY_End);
+        eq(c.ind._tab, 'gemini', 'KEY_End switches to Gemini');
+        await pressKey(Clutter.KEY_Home);
+        eq(c.ind._tab, 'claude', 'KEY_Home switches back to Claude');
+
+        // Arm Switch… -> accessible_name updates -> switching tabs disarms it
+        const sw = await c.click(/^Switch…/, 'arm Switch');
+        ok(/Confirm switching Claude/.test(sw.accessible_name), `armed accessible_name: ${sw.accessible_name}`);
+        c.tab('codex'); await sleep(150);
+        c.tab('claude'); await sleep(150);
+        eq(c.button(/^Switch…/)?.label, 'Switch…', 'switching tabs disarms armed Switch');
+        c.expectNoText(/Click Confirm/, 'warning cleared after tab switch');
+
+        // Arm Switch… -> Escape disarms WITHOUT closing the menu
+        const sw2 = await c.click(/^Switch…/, 'arm Switch for Escape');
+        sw2.grab_key_focus();
+        await sleep(50);
+        await pressKey(Clutter.KEY_Escape);
+        ok(c.ind.menu.isOpen, 'menu stays open after Escape disarms');
+        eq(c.button(/^Switch…/)?.label, 'Switch…', 'Escape disarmed Switch');
+
+        // Focus restoration across stream section patch
+        const swBtn = c.button(/^Switch…/);
+        swBtn.grab_key_focus();
+        await sleep(50);
+        ok(global.stage.get_key_focus() === swBtn, 'Switch focused before patch');
+        const patched = JSON.parse(readText(`${SC}/healthy.json`));
+        patched.claude.account.plan = 'max';
+        c.ind._accept(patched, 0.1, [], 'patch', c.ind._runSeq);
+        await sleep(50);
+        const rebuiltSw = c.button(/^Switch…/);
+        ok(rebuiltSw && rebuiltSw !== swBtn, 'account section rebuilt on plan change');
+        ok(global.stage.get_key_focus() === rebuiltSw, 'keyboard focus restored to rebuilt Switch button');
     });
 
     // ---------------- quit, and the AI Tracker app ----------------
@@ -1626,20 +2546,123 @@ function defineTests(ext) {
         ok(worst < 40, `slowest frame ${worst.toFixed(1)} ms`);
     });
 
-    test('Performance', 'switching tabs takes under 40 ms', async c => {
+    test('Performance', 'authoritative ring percentage displays immediately without mid-animation mismatch', async c => {
+        await c.show('healthy');
+        const upd = JSON.parse(readText(`${SC}/two.json`));
+        c.ind._accept(upd, 0.1, [], 'patch', c.ind._runSeq);
+        // Immediately (WITHOUT calling ring.finish()), the numeric label must already match 38% and 24%.
+        c.expectText(/^38%$/m, 'immediate authoritative 38%');
+        c.expectText(/^24%$/m, 'immediate authoritative 24%');
+        c.expectNoText(/^0%$/m, 'never flashes 0% during transition');
+    });
+
+    test('Performance', 'switching tabs takes under 16 ms after idle pre-warm', async c => {
         await c.show('history');
+        await sleep(300); // allow low-priority idle pre-warm of inactive tabs
         const times = [];
         for (const k of ['codex', 'gemini', 'claude', 'gemini', 'codex', 'claude']) {
             const t0 = GLib.get_monotonic_time();
             c.tab(k);
             times.push((GLib.get_monotonic_time() - t0) / 1000);
-            await sleep(400);
+            await sleep(250);
         }
         log('tab ms', times.map(x => x.toFixed(1)).join(' '));
-        ok(Math.max(...times) < 40, `slowest switch ${Math.max(...times) .toFixed(1)} ms`);
+        ok(Math.max(...times) < 16, `slowest switch ${Math.max(...times).toFixed(1)} ms (>= 16 ms)`);
     });
 
+    test('Performance', 'visible-paint tab switches stay under 40 ms p95 over 100 transitions (including 6-ring view)', async c => {
+        await c.show('many');
+        await sleep(300); // allow idle pre-warm of 6-ring Claude + 4-ring Codex/Gemini pages
+        const awaitPaint = () => new Promise(resolve => {
+            let done = false;
+            const finish = () => {
+                if (done)
+                    return;
+                done = true;
+                if (sigId)
+                    global.stage.disconnect(sigId);
+                if (tid)
+                    GLib.source_remove(tid);
+                resolve();
+            };
+            const sigId = global.stage.connect('after-paint', finish);
+            const tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                finish();
+                return GLib.SOURCE_REMOVE;
+            });
+            global.stage.queue_redraw();
+        });
+        const order = ['codex', 'gemini', 'claude'];
+        const times = [];
+        for (let step = 0; step < 100; step++) {
+            const k = order[step % order.length];
+            const t0 = GLib.get_monotonic_time();
+            c.tab(k);
+            await awaitPaint();
+            const dt = (GLib.get_monotonic_time() - t0) / 1000;
+            ok(c.ind._content.opacity > 0, `visible-paint step ${step} (${k}) must start at nonzero opacity`);
+            eq(c.ind._content.translation_x, 0, `R3-13: step ${step} (${k}) uses opacity-only transition (0px horizontal shift)`);
+            // R4-11: Checked tab pill updates synchronously on Frame 0 (0 ms CSS transition lag, matching active page).
+            const activeTabBtn = c.ind._tabButtons[k];
+            eq(activeTabBtn.checked, true, `R4-11: step ${step} (${k}) tab button checked immediately`);
+            ok(activeTabBtn.has_style_pseudo_class('checked'), `R4-11: step ${step} (${k}) tab has :checked style immediately`);
+            eq(activeTabBtn.get_theme_node().get_transition_duration(), 0,
+                `R4-11: step ${step} (${k}) checked tab has 0ms background transition lag`);
+            ok(activeTabBtn.get_theme_node().get_background_gradient()[0] !== St.GradientType.NONE,
+                `R4-11: step ${step} (${k}) checked tab renders active provider gradient immediately`);
+            for (const other of order) {
+                if (other !== k)
+                    eq(c.ind._tabButtons[other].checked, false, `R4-11: step ${step} (${other}) deselected immediately`);
+            }
+            const activeBox = c.ind._pages[k]?.box;
+            const [bw, bh] = activeBox ? activeBox.get_transformed_size() : [0, 0];
+            ok(bw > 0 && bh > 0, `visible-paint step ${step} (${k}) has visible geometry (${bw}x${bh})`);
+            if (step < 6) {
+                // R3-13: Assert strict horizontal containment inside the viewport on first painted frame for every tab.
+                const [vx] = c.ind._viewport.get_transformed_position();
+                const [vw] = c.ind._viewport.get_transformed_size();
+                walk(activeBox, a => {
+                    if (!a.mapped)
+                        return;
+                    const cls = a.style_class ?? '';
+                    if (a instanceof St.Label && (a.has_style_class_name('au-gauge-label-sm') || a.has_style_class_name('au-gauge-model-sm')))
+                        ok(!a.clutter_text.get_layout().is_ellipsized(), `R6-10: visible-paint ${k} gauge caption ellipsized: ${a.text}`);
+                    if (a === activeBox || /\bau-(?:banner-text|account-name|button|chip)\b/.test(cls)) {
+                        const [ax] = a.get_transformed_position();
+                        const [aw] = a.get_transformed_size();
+                        ok(ax >= vx - 1 && (ax + aw) <= (vx + vw + 1),
+                            `R3-13: clipped ${cls || 'page'} on ${k} ([${ax.toFixed(1)}, ${(ax + aw).toFixed(1)}] outside viewport [${vx.toFixed(1)}, ${(vx + vw).toFixed(1)}])`);
+                    }
+                });
+            }
+            times.push(dt);
+        }
+        const sorted = [...times].sort((a, b) => a - b);
+        const p50 = sorted[Math.floor(sorted.length * 0.5)];
+        const p95 = sorted[Math.floor(sorted.length * 0.95)];
+        const worst = sorted[sorted.length - 1];
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+        log(`visible-paint @${scale}x (100 switches)`, `p50=${p50.toFixed(1)}ms`, `p95=${p95.toFixed(1)}ms`, `max=${worst.toFixed(1)}ms`);
+        ok(p95 < 40, `visible-paint p95 ${p95.toFixed(1)} ms >= 40 ms`);
+    }, 30000);
+
     // ---------------- lifecycle (last: these replace the indicator) ----------------
+    test('Lifecycle', 'destroying the widget mid-action stops the running fix subprocess', async c => {
+        await c.show('healthy');
+        c.ind._runAction({
+            id: 'test-destroy-action', label: 'Long fix', busy: 'Running long fix…',
+            argv: ['sh', '-c', 'sleep 30'], done: 'Done',
+        });
+        await waitFor(() => c.ind._actionProc !== null, 'action process running');
+        const pid = c.ind._actionProc.get_identifier();
+        ok(pid && exists(`/proc/${pid}`), 'action subprocess alive');
+        c.ind.destroy();
+        await sleep(500);
+        ok(!exists(`/proc/${pid}`), 'action subprocess killed on destroy');
+        ext.ind = await ext._load('?v=after-action-destroy');
+        await sleep(400);
+    });
+
     test('Lifecycle', 'destroying the widget mid-run stops the collector', async c => {
         scenario('healthy', 30);
         c.open();
@@ -1658,10 +2681,111 @@ function defineTests(ext) {
         await sleep(500);
     });
 
-    test('Lifecycle', 'reloading the UI module in place (an update) works', async c => {
-        ok(c.ind && c.ind.menu, 'indicator from a re-imported module');
+    test('Lifecycle', 'versioned builds/<timestamp>/ hot-reload loads updated nested lib/ modules in-place', async c => {
+        const copyBuild = (stamp, patchFormat) => {
+            const dir = `${ext.path}/builds/${stamp}`;
+            GLib.mkdir_with_parents(`${dir}/lib`, 0o755);
+            Gio.File.new_for_path(`${ext.path}/ui.js`).copy(
+                Gio.File.new_for_path(`${dir}/ui.js`), Gio.FileCopyFlags.OVERWRITE, null, null);
+            const libDir = Gio.File.new_for_path(`${ext.path}/lib`);
+            const en = libDir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = en.next_file(null)) !== null) {
+                const name = info.get_name();
+                if (!name.endsWith('.js'))
+                    continue;
+                Gio.File.new_for_path(`${ext.path}/lib/${name}`).copy(
+                    Gio.File.new_for_path(`${dir}/lib/${name}`), Gio.FileCopyFlags.OVERWRITE, null, null);
+            }
+            if (patchFormat) {
+                const fp = `${dir}/lib/format.js`;
+                const src = readText(fp).replace("return 'Pro';", "return 'Pro';").replace("pro: 'Pro'", "pro: 'Pro v2'");
+                write(fp, src);
+            }
+            return `file://${dir}/ui.js`;
+        };
+        const u1 = copyBuild('20261212000001', false);
+        const u2 = copyBuild('20261212000002', true);
+        c.ind.destroy(); await sleep(250);
+        const m1 = await import(u1);
+        ext.ind = m1.createIndicator(ext);
+        Main.panel.addToStatusArea(`${ext.uuid}-b1`, ext.ind);
+        await sleep(350);
         await c.show('healthy');
-        c.expectText(/user@example\.com/);
+        c.expectText(/^Pro$/m, 'build 1 loads original nested lib/format.js');
+        ext.ind.destroy(); await sleep(300);
+        const m2 = await import(u2);
+        ext.ind = m2.createIndicator(ext);
+        Main.panel.addToStatusArea(`${ext.uuid}-b2`, ext.ind);
+        await sleep(350);
+        await c.show('healthy');
+        c.expectText(/^Pro v2$/m, 'build 2 hot-reloads updated nested lib/format.js in the same Shell session');
+        eq(widgetsInPanel(), 1, 'no duplicate indicators after nested hot-reload');
+        ext.ind.destroy(); await sleep(300);
+        ext.ind = await ext._load('?v=after-builds');
+        await sleep(350);
+    });
+
+    test('Lifecycle', 'oversized > 1 MiB snapshot, disabled cache env, symlinked cache dir, and yesterday rollover are handled safely', async c => {
+        c.ind.destroy();
+        await sleep(250);
+        const snap = `${HOME}/.cache/agent-usage/last-snapshot.json`;
+        write(snap, `{"claude":{"pad":"${'a'.repeat(1_200_000)}"}}`);
+        ext.ind = await ext._load('?v=oversized-snap');
+        await sleep(500);
+        ok(!c.ind._data && !c.ind._fromDisk, 'oversized > 1 MiB snapshot rejected cleanly');
+        GLib.unlink(snap);
+
+        // R2-10: Empty AGENT_USAGE_CACHE_DIR disables disk snapshot loading
+        const validSnap = readText(`${SC}/snapshot-heavy.json`);
+        write(snap, validSnap);
+        Gio.File.new_for_path(snap).set_attribute_uint32('unix::mode', 0o600, Gio.FileQueryInfoFlags.NONE, null);
+        GLib.setenv('AGENT_USAGE_CACHE_DIR', '', true);
+        try {
+            c.ind.destroy(); await sleep(200);
+            ext.ind = await ext._load('?v=cache-disabled');
+            await sleep(400);
+            ok(!c.ind._data && !c.ind._fromDisk, 'empty AGENT_USAGE_CACHE_DIR disables disk snapshot loading');
+
+            // Symlinked cache directory rejected
+            const linkDir = `${HOME}/.cache/agent-usage-symlink`;
+            if (exists(linkDir))
+                GLib.unlink(linkDir);
+            Gio.File.new_for_path(linkDir).make_symbolic_link(`${HOME}/.cache/agent-usage`, null);
+            GLib.setenv('AGENT_USAGE_CACHE_DIR', linkDir, true);
+            c.ind.destroy(); await sleep(200);
+            ext.ind = await ext._load('?v=cache-symlink');
+            await sleep(400);
+            ok(!c.ind._data && !c.ind._fromDisk, 'symlinked AGENT_USAGE_CACHE_DIR rejected cleanly');
+            GLib.unlink(linkDir);
+        } finally {
+            GLib.unsetenv('AGENT_USAGE_CACHE_DIR');
+        }
+
+        // Midnight rollover on disk snapshot hides yesterday's daily totals while keeping Codex lifetime
+        const oldSnap = JSON.parse(readText(`${SC}/healthy.json`));
+        oldSnap.generated_at = nowS() - 2 * 86400;
+        write(snap, JSON.stringify(oldSnap));
+        Gio.File.new_for_path(snap).set_attribute_uint32('unix::mode', 0o600, Gio.FileQueryInfoFlags.NONE, null);
+        c.ind.destroy(); await sleep(200);
+        ext.ind = await ext._load('?v=midnight-snap');
+        await waitFor(() => c.ind._fromDisk && c.ind._models !== null, 'yesterday snapshot loaded', 4000);
+        eq(c.model('claude').tokens, null, 'yesterday disk snapshot hides Claude Tokens today');
+        eq(c.model('codex').tokens.tiles[0].value, '–', 'yesterday disk snapshot hides Codex today total');
+        eq(c.model('codex').tokens.tiles[2].value, '1.84B', 'yesterday disk snapshot keeps Codex lifetime');
+
+        // R6-09: First refresh failure after loading a disk snapshot MUST show warning footer
+        // instead of masking the error with "Saved HH:MM · opens update it".
+        scenario('garbage', 0.1);
+        c.open();
+        await c.idle(); await sleep(150);
+        ok(c.ind._fromDisk && c.ind._lastError !== null, 'R6-09: disk snapshot retained after first-refresh failure');
+        ok(c.ind._status.has_style_class_name('au-footer-warn'), 'R6-09: warning tone applied over disk snapshot');
+        c.expectText(/Refresh failed · saved /, 'R6-09: failure footer takes precedence over disk-snapshot copy');
+        c.expectNoText(/opens update it/, 'R6-09: disk-snapshot copy does not mask refresh failure');
+        ok(!c.ind._status.clutter_text.get_layout().is_ellipsized(), 'R6-09: disk-snapshot failure footer fits without ellipsis');
+        ok(/Could not read usage data/.test(c.ind._status.accessible_name ?? ''), 'R6-09: full detail preserved in accessible_name');
+        GLib.unlink(snap);
     });
 
     test('Lifecycle', 'a new widget removes leftover copies: one in the top bar, and the app reaches it', async c => {

@@ -7,6 +7,11 @@ license = "MIT"
 repository = "https://github.com/danielmapar/ai-tracker-fedora-linux"
 rust-version = "1.88"
 
+[features]
+default = []
+# Opt-in loopback mock transport & deterministic probe-delay hooks strictly for E2E harnesses.
+test-endpoints = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -15,6 +20,7 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 # Already in the dependency tree (serde_json, ring): local time zone rules and fast substring search.
 libc = "0.2"
 memchr = "2"
+zeroize = "1"
 
 [profile.release]
 opt-level = "s"

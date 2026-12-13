@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and install AI Tracker for the current user:
 #   collector  -> ~/.local/bin/agent-usage                                   (Rust, via cargo)
+#   helper     -> ~/.local/bin/codex-remote-stop-stray                       (dedicated stray cleanup)
 #   extension  -> ~/.local/share/gnome-shell/extensions/ai-tracker@danielmapar
 #   app        -> "AI Tracker" in Activities (opens the widget; Quit in its right-click menu)
 #                 and the `ai-tracker [--quit]` command in ~/.local/bin
@@ -33,9 +34,11 @@ echo "==> collector"
 mkdir -p "$BIN"
 install -m 755 "$REPO/collector/target/release/agent-usage" "$BIN/agent-usage"
 echo "    $BIN/agent-usage"
+install -m 755 "$REPO/remote-workers/codex-remote-stop-stray" "$BIN/codex-remote-stop-stray"
+echo "    $BIN/codex-remote-stop-stray"
 
 echo "==> extension"
-mkdir -p "$DEST/icons"
+mkdir -p "$DEST/icons" "$DEST/lib" "$DEST/builds"
 # extension.js is the loader. Replace it only when it changed: a new loader needs a re-login.
 loader_changed=0
 if ! cmp -s "$SRC/extension.js" "$DEST/extension.js"; then
@@ -43,13 +46,18 @@ if ! cmp -s "$SRC/extension.js" "$DEST/extension.js"; then
     loader_changed=1
 fi
 install -m 644 "$SRC/metadata.json" "$SRC/stylesheet.css" "$SRC/ui.js" "$DEST/"
+install -m 644 "$SRC"/lib/*.js "$DEST/lib/"
 install -m 644 "$SRC"/icons/*.svg "$DEST/icons/"
-build="ui-$(date +%Y%m%d%H%M%S).js"
-install -m 644 "$SRC/ui.js" "$DEST/$build"
+stamp="$(date +%Y%m%d%H%M%S)"
+build="builds/$stamp/ui.js"
+mkdir -p "$DEST/builds/$stamp/lib"
+install -m 644 "$SRC/ui.js" "$DEST/builds/$stamp/ui.js"
+install -m 644 "$SRC"/lib/*.js "$DEST/builds/$stamp/lib/"
 printf '%s\n' "$build" > "$DEST/ui-current.tmp"
 mv "$DEST/ui-current.tmp" "$DEST/ui-current"
-# Older builds are no longer referenced (ui.js stays as the loader's fallback).
-find "$DEST" -maxdepth 1 -name 'ui-*.js' ! -name "$build" -delete
+# Older builds are no longer referenced (root ui.js + lib/ stay as the loader's fallback).
+find "$DEST" -maxdepth 1 -name 'ui-*.js' -delete
+find "$DEST/builds" -mindepth 1 -maxdepth 1 -type d ! -name "$stamp" -exec rm -rf -- {} +
 echo "    $DEST ($build)"
 
 # Enabled at the next login even if this shell has never seen the extension. Installing turns a
@@ -78,7 +86,19 @@ SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$SHARE/applications" "$SHARE/icons/hicolor/scalable/apps"
 install -m 755 "$REPO/app/ai-tracker" "$BIN/ai-tracker"
 install -m 644 "$REPO/app/$APP_ID.svg" "$SHARE/icons/hicolor/scalable/apps/$APP_ID.svg"
-sed "s|@BIN@|$BIN|g" "$REPO/app/$APP_ID.desktop.in" > "$SHARE/applications/.$APP_ID.desktop.tmp"
+python3 -I - "$REPO/app/$APP_ID.desktop.in" "$SHARE/applications/.$APP_ID.desktop.tmp" "$BIN" <<'EOF'
+import pathlib, sys
+src, dst, bin_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+# Desktop Entry Exec double-quoted argument escaping: \, ", `, $, and % -> %%.
+escaped = (bin_dir
+    .replace("\\", "\\\\")
+    .replace('"', '\\"')
+    .replace("`", "\\`")
+    .replace("$", "\\$")
+    .replace("%", "%%"))
+text = pathlib.Path(src).read_text(encoding="utf-8").replace("@BIN@", escaped)
+pathlib.Path(dst).write_text(text, encoding="utf-8")
+EOF
 chmod 644 "$SHARE/applications/.$APP_ID.desktop.tmp"
 mv "$SHARE/applications/.$APP_ID.desktop.tmp" "$SHARE/applications/$APP_ID.desktop"
 if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$SHARE/applications" || true; fi

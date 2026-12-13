@@ -48,20 +48,23 @@
 .au-tab {
   padding: 7px 8px;
   border-radius: 10px;
-  color: rgba(255, 255, 255, 0.66);
+  color: rgba(255, 255, 255, 0.72);
   font-weight: 700;
-  transition-duration: 180ms;
 }
 .au-tab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.07); }
-.au-tab:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.35); }
+.au-tab:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.45); }
 .au-tab:checked {
   color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   background-gradient-direction: horizontal;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
-.au-tab-claude:checked { background-gradient-start: #ee9067; background-gradient-end: #cf5f3b; }
-.au-tab-codex:checked { background-gradient-start: #1fae9f; background-gradient-end: #545ee0; }
-.au-tab-gemini:checked { background-gradient-start: #4b8bf5; background-gradient-end: #8e5cf6; }
+.au-tab:checked:focus {
+  box-shadow: inset 0 0 0 2px #ffffff;
+}
+.au-tab-claude:checked { background-gradient-start: #bf522c; background-gradient-end: #9c381b; }
+.au-tab-codex:checked { background-gradient-start: #127e72; background-gradient-end: #3a43be; }
+.au-tab-gemini:checked { background-gradient-start: #2e68cc; background-gradient-end: #6b3ad2; }
 
 .au-tab-inner { spacing: 6px; }
 .au-tab-icon { icon-size: 1.1em; }
@@ -101,14 +104,17 @@
 .au-banner.au-level-ok { background-color: rgba(87, 217, 138, 0.11); }
 .au-banner.au-level-warn { background-color: rgba(246, 196, 83, 0.14); }
 .au-banner.au-level-bad { background-color: rgba(255, 107, 107, 0.16); }
+.au-banner.au-level-idle { background-color: rgba(255, 255, 255, 0.06); }
 .au-banner-dot { width: 10px; height: 10px; border-radius: 5px; }
 .au-level-ok .au-banner-dot { background-color: #57d98a; box-shadow: 0 0 0 3px rgba(87, 217, 138, 0.22); }
 .au-level-warn .au-banner-dot { background-color: #f6c453; box-shadow: 0 0 0 3px rgba(246, 196, 83, 0.24); }
 .au-level-bad .au-banner-dot { background-color: #ff6b6b; box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.26); }
+.au-level-idle .au-banner-dot { background-color: rgba(255, 255, 255, 0.45); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14); }
 .au-banner-text { font-weight: 700; font-size: 0.95em; }
 .au-banner.au-level-ok .au-banner-text { color: #c4f2d6; }
 .au-banner.au-level-warn .au-banner-text { color: #ffe6ad; }
 .au-banner.au-level-bad .au-banner-text { color: #ffc9c9; }
+.au-banner.au-level-idle .au-banner-text { color: rgba(255, 255, 255, 0.88); }
 .au-pips { spacing: 4px; }
 .au-pip { width: 6px; height: 6px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.3); }
 .au-pip.au-level-ok { background-color: #57d98a; }
@@ -145,7 +151,7 @@
 .au-claude .au-plan { color: #ffc6ad; background-color: rgba(232, 132, 95, 0.22); }
 .au-codex .au-plan { color: #a6f0e6; background-color: rgba(47, 200, 181, 0.2); }
 .au-gemini .au-plan { color: #d6e6ff; background-color: rgba(94, 160, 255, 0.22); }
-.au-account-sub { font-size: 0.8em; color: rgba(255, 255, 255, 0.55); }
+.au-account-sub { font-size: 0.8em; color: rgba(255, 255, 255, 0.72); }
 
 /* buttons */
 .au-button {
@@ -159,17 +165,20 @@
 }
 .au-button:hover { background-color: rgba(255, 255, 255, 0.16); }
 .au-button:active { background-color: rgba(255, 255, 255, 0.22); }
-.au-button:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.4); }
-.au-button-accent { background-gradient-direction: horizontal; }
-.au-claude .au-button-accent { background-gradient-start: #ee9067; background-gradient-end: #cf5f3b; }
-.au-codex .au-button-accent { background-gradient-start: #1fae9f; background-gradient-end: #545ee0; }
-.au-gemini .au-button-accent { background-gradient-start: #4b8bf5; background-gradient-end: #8e5cf6; }
+.au-button:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.45); }
+.au-button-accent {
+  background-gradient-direction: horizontal;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+.au-claude .au-button-accent { background-gradient-start: #bf522c; background-gradient-end: #9c381b; }
+.au-codex .au-button-accent { background-gradient-start: #127e72; background-gradient-end: #3a43be; }
+.au-gemini .au-button-accent { background-gradient-start: #2e68cc; background-gradient-end: #6b3ad2; }
 
 /* sections and cards */
 .au-section { spacing: 7px; }
 .au-section-head { padding: 0 4px; }
-.au-section-title { font-size: 0.8em; font-weight: 800; color: rgba(255, 255, 255, 0.55); }
-.au-section-aside { font-size: 0.78em; color: rgba(255, 255, 255, 0.4); }
+.au-section-title { font-size: 0.8em; font-weight: 800; color: rgba(255, 255, 255, 0.72); }
+.au-section-aside { font-size: 0.78em; color: rgba(255, 255, 255, 0.72); }
 .au-card {
   spacing: 12px;
   padding: 14px;
@@ -177,7 +186,7 @@
   border: 1px solid rgba(255, 255, 255, 0.05);
   background-color: rgba(255, 255, 255, 0.045);
 }
-.au-muted { font-size: 0.85em; color: rgba(255, 255, 255, 0.5); padding: 0 4px; }
+.au-muted { font-size: 0.85em; color: rgba(255, 255, 255, 0.72); padding: 0 4px; }
 
 /* ---------- gauges ---------- */
 
@@ -205,17 +214,17 @@
 .au-root .au-ring.au-skel-ring { -au-ring-track: rgba(255, 255, 255, 0.07); }
 
 .au-ring-center { spacing: 0; }
-.au-ring-pct { font-weight: 800; font-feature-settings: "tnum"; }
+.au-ring-pct { color: #ffffff; font-weight: 800; font-feature-settings: "tnum"; }
 .au-ring-xl-stack .au-ring-pct { font-size: 1.6em; }
 .au-ring-lg-stack .au-ring-pct { font-size: 1.32em; }
 .au-ring-md-stack .au-ring-pct { font-size: 1.12em; }
 .au-ring-xl-stack .au-ring-pct-wide { font-size: 1.38em; }
 .au-ring-lg-stack .au-ring-pct-wide { font-size: 1.12em; }
 .au-ring-md-stack .au-ring-pct-wide { font-size: 0.96em; }
-.au-ring-unit { font-size: 0.68em; font-weight: 600; color: rgba(255, 255, 255, 0.5); }
+.au-ring-unit { font-size: 0.68em; font-weight: 600; color: rgba(255, 255, 255, 0.72); }
 .au-ring-md-stack .au-ring-unit { font-size: 0.62em; }
 .au-ring-stack.au-level-warn .au-ring-pct { color: #ffd88a; }
-.au-ring-stack.au-level-bad .au-ring-pct { color: #ffa0a0; }
+.au-ring-stack.au-level-bad .au-ring-pct { color: #ffbaba; }
 
 .au-gauge-hero { spacing: 18px; padding: 0 2px; }
 .au-gauge-hero-sm { spacing: 14px; padding: 2px 2px; }
@@ -224,19 +233,22 @@
 .au-gauge-info { spacing: 3px; }
 .au-gauge-title { spacing: 8px; }
 .au-gauge-label { font-size: 1.05em; font-weight: 800; }
-.au-gauge-label-sm { font-size: 0.88em; padding-top: 5px; }
+.au-gauge-label-sm { font-size: 0.84em; padding-top: 5px; }
+.au-gauge-model-sm { font-size: 0.78em; font-weight: 600; color: rgba(255, 255, 255, 0.88); }
 .au-gauge-reset { font-weight: 600; color: rgba(255, 255, 255, 0.9); font-feature-settings: "tnum"; }
-.au-gauge-when { font-size: 0.8em; color: rgba(255, 255, 255, 0.5); font-feature-settings: "tnum"; }
+.au-gauge-when { font-size: 0.8em; color: rgba(255, 255, 255, 0.72); font-feature-settings: "tnum"; }
 .au-gauge-pace { font-size: 0.8em; font-weight: 600; }
-.au-gauge-pace.au-level-ok { color: rgba(143, 232, 177, 0.85); }
+.au-gauge-pace.au-level-ok { color: rgba(143, 232, 177, 0.92); }
 .au-gauge-pace.au-level-warn { color: #f6c453; }
+.au-gauge-pace.au-level-bad { color: #ffd6d6; }
 .au-gauge-grid { spacing: 14px; }
 .au-gauge-row { spacing: 8px; }
-.au-gauge-col { spacing: 2px; }
-.au-gauge-reset-sm { font-size: 0.78em; color: rgba(255, 255, 255, 0.55); font-feature-settings: "tnum"; }
+.au-gauge-col { spacing: 2px; padding: 0 1px; }
+.au-gauge-reset-sm { font-size: 0.78em; color: rgba(255, 255, 255, 0.72); font-feature-settings: "tnum"; }
 .au-gauge-pace-sm { font-size: 0.74em; font-weight: 700; }
+.au-gauge-pace-sm.au-level-ok { color: rgba(143, 232, 177, 0.92); }
 .au-gauge-pace-sm.au-level-warn { color: #f6c453; }
-.au-gauge-pace-sm.au-level-bad { color: #ff8f8f; }
+.au-gauge-pace-sm.au-level-bad { color: #ffd6d6; }
 
 /* model-pool groups inside the Gemini Plan limits card (Gemini vs. Claude & GPT) */
 .au-card.au-limits-grouped { spacing: 9px; padding: 10px; }
@@ -271,12 +283,12 @@
 .au-pool-title { font-size: 0.84em; font-weight: 800; }
 .au-pool-gemini .au-pool-title { color: #dcebff; }
 .au-pool-partner .au-pool-title { color: #ffe2d4; }
-.au-pool-sub { font-size: 0.72em; font-weight: 600; color: rgba(255, 255, 255, 0.48); }
+.au-pool-sub { font-size: 0.72em; font-weight: 600; color: rgba(255, 255, 255, 0.72); }
 .au-pool-group .au-gauge-label-sm { padding-top: 3px; }
 
 .au-tag { font-size: 0.7em; font-weight: 800; padding: 1px 7px; border-radius: 999px; }
-.au-tag.au-level-warn { color: #ffd88a; background-color: rgba(246, 196, 83, 0.18); }
-.au-tag.au-level-bad { color: #ffb0b0; background-color: rgba(255, 107, 107, 0.2); }
+.au-tag.au-level-warn { color: #ffebb8; background-color: rgba(200, 148, 36, 0.22); }
+.au-tag.au-level-bad { color: #ffd6d6; background-color: rgba(200, 50, 50, 0.28); }
 
 /* extra-usage bar and credits line */
 .au-extra { spacing: 10px; padding: 0 2px; }
@@ -294,7 +306,7 @@
 .au-notice.au-level-bad .au-notice-icon { color: #ff8f8f; }
 .au-notice-body { spacing: 2px; }
 .au-notice-title { font-size: 0.92em; font-weight: 700; }
-.au-notice-text { font-size: 0.82em; color: rgba(255, 255, 255, 0.65); }
+.au-notice-text { font-size: 0.82em; color: rgba(255, 255, 255, 0.78); }
 
 /* ---------- tokens ---------- */
 
@@ -310,7 +322,7 @@
 .au-claude .au-tile-value { color: #ffe0d2; }
 .au-codex .au-tile-value { color: #d4f7f2; }
 .au-gemini .au-tile-value { color: #dce8ff; }
-.au-tile-caption { font-size: 0.75em; color: rgba(255, 255, 255, 0.5); }
+.au-tile-caption { font-size: 0.75em; color: rgba(255, 255, 255, 0.72); }
 
 /* ---------- remote access ---------- */
 
@@ -326,24 +338,25 @@
 .au-row.au-level-bad .au-row-icon { color: #ff8f8f; }
 .au-row-text { spacing: 1px; }
 .au-row-name { font-size: 0.92em; font-weight: 700; }
-.au-row-detail { font-size: 0.8em; color: rgba(255, 255, 255, 0.55); }
-.au-row-item { font-size: 0.78em; color: rgba(255, 255, 255, 0.45); padding-left: 2px; }
+.au-row-detail { font-size: 0.8em; color: rgba(255, 255, 255, 0.72); }
+.au-row-hint { font-size: 0.8em; color: rgba(255, 255, 255, 0.82); padding-top: 2px; }
+.au-row-item { font-size: 0.78em; color: rgba(255, 255, 255, 0.72); padding-left: 2px; }
 
 .au-chip {
-  spacing: 6px;
   min-width: 4.6em;
   padding: 3px 10px;
   border-radius: 999px;
 }
+.au-chip-inner { spacing: 6px; }
 .au-chip-dot { width: 7px; height: 7px; border-radius: 4px; }
 .au-chip-label { font-size: 0.74em; font-weight: 800; }
-.au-chip.au-level-ok { color: #93e9b4; background-color: rgba(87, 217, 138, 0.14); }
+.au-chip.au-level-ok { color: #a6f2c2; background-color: rgba(87, 217, 138, 0.14); }
 .au-chip.au-level-ok .au-chip-dot { background-color: #57d98a; }
-.au-chip.au-level-warn { color: #ffd88a; background-color: rgba(246, 196, 83, 0.16); }
+.au-chip.au-level-warn { color: #ffe6a8; background-color: rgba(215, 160, 42, 0.18); }
 .au-chip.au-level-warn .au-chip-dot { background-color: #f6c453; }
-.au-chip.au-level-bad { color: #ffaeae; background-color: rgba(255, 107, 107, 0.18); }
+.au-chip.au-level-bad { color: #ffd0d0; background-color: rgba(215, 62, 62, 0.22); }
 .au-chip.au-level-bad .au-chip-dot { background-color: #ff6b6b; }
-.au-chip.au-level-idle { color: rgba(255, 255, 255, 0.6); background-color: rgba(255, 255, 255, 0.07); }
+.au-chip.au-level-idle { color: rgba(255, 255, 255, 0.80); background-color: rgba(255, 255, 255, 0.07); }
 .au-chip.au-level-idle .au-chip-dot { background-color: rgba(255, 255, 255, 0.35); }
 
 .au-link {
@@ -363,7 +376,7 @@
 /* ---------- footer ---------- */
 
 .au-footer { spacing: 8px; padding: 12px 4px 2px 8px; }
-.au-footer-status { font-size: 0.8em; color: rgba(255, 255, 255, 0.5); font-feature-settings: "tnum"; }
+.au-footer-status { font-size: 0.8em; color: rgba(255, 255, 255, 0.72); font-feature-settings: "tnum"; }
 .au-footer-status.au-footer-busy { color: rgba(255, 255, 255, 0.78); }
 .au-claude .au-footer-status.au-footer-busy { color: #ffb699; }
 .au-codex .au-footer-status.au-footer-busy { color: #7fe6d6; }
@@ -379,18 +392,19 @@
 }
 .au-refresh:hover { background-color: rgba(255, 255, 255, 0.15); }
 .au-refresh:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.35); }
-.au-refresh:insensitive { color: rgba(255, 255, 255, 0.6); background-color: rgba(255, 255, 255, 0.05); }
+.au-refresh:insensitive { color: rgba(255, 255, 255, 0.68); background-color: rgba(255, 255, 255, 0.05); }
 .au-refresh-inner { spacing: 7px; }
 .au-refresh-icon { icon-size: 1em; }
 .au-refresh-label { font-size: 0.85em; font-weight: 700; }
 .au-quit {
+  margin-right: 4px;
   padding: 6px 8px;
   border-radius: 999px;
-  color: rgba(255, 255, 255, 0.62);
+  color: rgba(255, 255, 255, 0.72);
   transition-duration: 120ms;
 }
-.au-quit:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.12); }
-.au-quit:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.35); }
+.au-quit:hover { color: #ffb0b0; background-color: rgba(255, 107, 107, 0.18); }
+.au-quit:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.45); }
 .au-quit-icon { icon-size: 1em; }
 
 /* ---------- first-open skeleton ---------- */
@@ -420,7 +434,7 @@
 }
 .au-empty-icon { icon-size: 2.2em; color: #f6c453; }
 .au-empty-title { font-size: 1.05em; font-weight: 800; }
-.au-empty-text { font-size: 0.85em; color: rgba(255, 255, 255, 0.65); text-align: center; }
+.au-empty-text { font-size: 0.85em; color: rgba(255, 255, 255, 0.74); text-align: center; }
 
 /* ---------- v3: streamed parts, today's history, fix buttons ---------- */
 
@@ -432,7 +446,7 @@
 
 /* today's timeline of a worker: midnight → now, up-time in the tab accent, a dot per incident */
 .au-history { spacing: 3px; padding-top: 5px; }
-.au-history-text { font-size: 0.76em; color: rgba(255, 255, 255, 0.55); font-feature-settings: "tnum"; }
+.au-history-text { font-size: 0.76em; color: rgba(255, 255, 255, 0.72); font-feature-settings: "tnum"; }
 .au-timeline {
   height: 10px;
   -au-ring-track: rgba(255, 255, 255, 0.08);
@@ -444,7 +458,7 @@
 .au-codex .au-timeline { -au-ring-from: #44e3c9; -au-ring-to: #6a6ff5; }
 .au-gemini .au-timeline { -au-ring-from: #7ab8ff; -au-ring-to: #b37aff; }
 .au-timeline-axis { padding: 0 1px; }
-.au-timeline-tick { font-size: 0.62em; color: rgba(255, 255, 255, 0.3); font-feature-settings: "tnum"; }
+.au-timeline-tick { font-size: 0.74em; color: rgba(255, 255, 255, 0.70); font-feature-settings: "tnum"; }
 
 /* fix buttons inside a worker row (two-step ones turn amber when armed) */
 .au-row-action {
@@ -459,14 +473,14 @@
 .au-claude .au-row-action { background-color: rgba(232, 132, 95, 0.3); }
 .au-claude .au-row-action:hover { background-color: rgba(232, 132, 95, 0.45); }
 .au-codex .au-row-action { background-color: rgba(47, 200, 181, 0.28); }
-.au-codex .au-row-action:hover { background-color: rgba(47, 200, 181, 0.42); }
+.au-codex .au-row-action:hover { background-color: rgba(24, 152, 138, 0.44); }
 .au-gemini .au-row-action { background-color: rgba(102, 142, 248, 0.28); }
 .au-gemini .au-row-action:hover { background-color: rgba(102, 142, 248, 0.43); }
-.au-root .au-row-action.au-row-action-armed { color: #ffe1a0; background-color: rgba(246, 196, 83, 0.26); }
-.au-root .au-button.au-button-armed { color: #ffe1a0; background-color: rgba(246, 196, 83, 0.26); }
+.au-root .au-row-action.au-row-action-armed { color: #fff2cc; background-color: rgba(180, 125, 22, 0.34); }
+.au-root .au-button.au-button-armed { color: #fff2cc; background-color: rgba(180, 125, 22, 0.34); }
 .au-account-warning { font-size: 0.8em; color: #f6c453; padding: 7px 4px 0 4px; }
 .au-row-action:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.4); }
-.au-root .au-row-action:insensitive { color: rgba(255, 255, 255, 0.5); background-color: rgba(255, 255, 255, 0.07); }
+.au-root .au-row-action:insensitive { color: rgba(255, 255, 255, 0.68); background-color: rgba(255, 255, 255, 0.07); }
 
 /* open link + copy button */
 .au-link-row { spacing: 6px; margin: 2px 0 10px 0; }
@@ -484,8 +498,11 @@
 /* ---------- shared Rex terminal server dock ---------- */
 
 .au-viewport-scroll {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  padding-bottom: 6px;
+}
+.au-viewport-scroll .au-content {
+  padding-right: 12px;
 }
 .au-rex-host { padding-top: 10px; }
 .au-rex-dock {
@@ -537,7 +554,7 @@
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 .au-rex-meta { spacing: 8px; }
-.au-rex-meta-text { font-size: 0.78em; color: rgba(255, 255, 255, 0.70); font-feature-settings: "tnum"; }
+.au-rex-meta-text { font-size: 0.78em; color: rgba(255, 255, 255, 0.72); font-feature-settings: "tnum"; }
 .au-rex-tools { spacing: 5px; }
 .au-rex-tool {
   spacing: 4px;
@@ -550,9 +567,9 @@
 .au-rex-tool-codex .au-rex-tool-icon { color: #4fe0cc; }
 .au-rex-tool-gemini .au-rex-tool-icon { color: #8cbeff; }
 .au-rex-tool-count { font-size: 0.72em; font-weight: 800; color: rgba(255, 255, 255, 0.88); font-feature-settings: "tnum"; }
-.au-rex-note { font-size: 0.78em; color: rgba(255, 255, 255, 0.70); }
+.au-rex-note { font-size: 0.78em; color: rgba(255, 255, 255, 0.72); }
 .au-rex-ts-warn { font-size: 0.78em; color: #ffd88a; }
-.au-rex-confirm-note { font-size: 0.74em; color: rgba(255, 225, 160, 0.82); padding-left: 2px; }
+.au-rex-confirm-note { font-size: 0.76em; color: #ffe1a0; padding-left: 2px; }
 
 .au-rex-addr-row { spacing: 6px; }
 .au-rex-addr {
@@ -578,13 +595,16 @@
 }
 .au-rex-btn:hover { background-color: rgba(255, 255, 255, 0.16); }
 .au-rex-btn:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.4); }
-.au-rex-btn:insensitive { color: rgba(255, 255, 255, 0.48); background-color: rgba(255, 255, 255, 0.05); }
-.au-rex-btn-primary { color: #c4f2d6; background-color: rgba(87, 217, 138, 0.2); }
-.au-rex-btn-primary:hover { background-color: rgba(87, 217, 138, 0.32); }
-.au-rex-btn-danger:hover { color: #ffc4c4; background-color: rgba(255, 107, 107, 0.22); }
-.au-rex-btn-warn { color: #ffe1a0; background-color: rgba(246, 196, 83, 0.22); }
-.au-rex-btn-warn:hover { background-color: rgba(246, 196, 83, 0.34); }
-.au-root .au-rex-btn.au-row-action-armed { color: #ffe1a0; background-color: rgba(246, 196, 83, 0.26); }
+.au-rex-btn:insensitive { color: rgba(255, 255, 255, 0.72); background-color: rgba(255, 255, 255, 0.05); }
+.au-rex-btn-primary { color: #daffe8; background-color: rgba(32, 148, 84, 0.26); }
+.au-rex-btn-primary:hover { color: #e8fff0; background-color: rgba(32, 148, 84, 0.38); }
+.au-rex-btn-danger { color: #ffffff; background-color: rgba(255, 255, 255, 0.09); }
+.au-rex-btn-danger:hover { color: #ffe2e2; background-color: rgba(196, 58, 58, 0.28); }
+.au-rex-btn-warn { color: #fff2d0; background-color: rgba(168, 118, 18, 0.24); }
+.au-rex-btn-warn:hover { color: #fff8e0; background-color: rgba(168, 118, 18, 0.34); }
+.au-root .au-rex-btn.au-row-action-armed { color: #fff4d6; background-color: rgba(168, 118, 18, 0.28); }
+.au-root .au-rex-btn.au-row-action-armed:hover { color: #fff8e0; background-color: rgba(168, 118, 18, 0.36); }
 .au-rex-btn-inner { spacing: 5px; }
 .au-rex-btn-icon { icon-size: 1.13em; }
 .au-rex-btn-label { font-size: 1em; font-weight: 800; }
+.au-omitted-windows { font-size: 0.78em; padding-top: 2px; }
