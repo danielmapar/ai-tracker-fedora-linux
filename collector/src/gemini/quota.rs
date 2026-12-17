@@ -125,6 +125,7 @@ fn gemini_post(
     agent: &ureq::Agent,
     url: &str,
     auth: &str,
+    account_track: Option<&str>,
     body: Value,
     deadline: Instant,
 ) -> Result<Value, GeminiHttpErr> {
@@ -132,14 +133,16 @@ fn gemini_post(
     if rem.is_zero() {
         return Err(GeminiHttpErr::Network);
     }
-    match agent
+    let mut req = agent
         .post(url)
         .set("Authorization", auth)
         .set("Content-Type", "application/json")
         .set("User-Agent", GEMINI_USER_AGENT)
-        .timeout(rem.min(Duration::from_secs(8)))
-        .send_json(body)
-    {
+        .timeout(rem.min(Duration::from_secs(8)));
+    if let Some(track) = account_track {
+        req = req.set("X-Aicode-Account-Track", track);
+    }
+    match req.send_json(body) {
         Ok(r) => {
             let status = r.status();
             if (300..400).contains(&status) {
@@ -192,6 +195,7 @@ pub fn gemini_usage(creds: &GeminiCreds, live: bool) -> Value {
         }
         GeminiCreds::OAuth {
             email,
+            account_track,
             expiry,
             access_token,
             ..
@@ -199,7 +203,11 @@ pub fn gemini_usage(creds: &GeminiCreds, live: bool) -> Value {
             if !live {
                 return json!({ "off": true });
             }
-            let v = gemini_usage_live(*expiry, access_token.as_deref().map(String::as_str));
+            let v = gemini_usage_live(
+                *expiry,
+                access_token.as_deref().map(String::as_str),
+                *account_track,
+            );
             let ok = v.get("windows").is_some();
             let acct = email.as_deref().and_then(AccountIdentity::email);
             with_last_good("gemini-usage-last.json", v, ok, acct.as_ref())
@@ -207,7 +215,11 @@ pub fn gemini_usage(creds: &GeminiCreds, live: bool) -> Value {
     }
 }
 
-fn gemini_usage_live(expiry: Option<i64>, access_token: Option<&str>) -> Value {
+fn gemini_usage_live(
+    expiry: Option<i64>,
+    access_token: Option<&str>,
+    account_track: Option<&str>,
+) -> Value {
     if expiry.is_some_and(|exp| exp < now()) {
         return json!({ "error": "Login token expired. Use any Antigravity session and it renews." });
     }
@@ -233,17 +245,23 @@ fn gemini_usage_live(expiry: Option<i64>, access_token: Option<&str>) -> Value {
                 &agent,
                 &format!("{base}/v1internal:loadCodeAssist"),
                 auth.as_str(),
+                account_track,
                 json!({
                     "metadata": {
-                        "ideType": "IDE_UNSPECIFIED",
-                        "platform": "PLATFORM_UNSPECIFIED",
-                        "pluginType": "GEMINI",
+                        "ideType": "ANTIGRAVITY",
                     }
                 }),
                 deadline,
             )
         });
-        let sum = gemini_post(&agent, &summary_url, auth.as_str(), json!({}), deadline);
+        let sum = gemini_post(
+            &agent,
+            &summary_url,
+            auth.as_str(),
+            account_track,
+            json!({}),
+            deadline,
+        );
         (lca.join().ok(), sum)
     });
     trace("gemini usage: responses");
@@ -260,6 +278,7 @@ fn gemini_usage_live(expiry: Option<i64>, access_token: Option<&str>) -> Value {
                 &agent,
                 &summary_url,
                 auth.as_str(),
+                account_track,
                 json!({ "project": p }),
                 deadline,
             )
@@ -276,6 +295,7 @@ fn gemini_usage_live(expiry: Option<i64>, access_token: Option<&str>) -> Value {
             &agent,
             &format!("{base}/v1internal:retrieveUserQuota"),
             auth.as_str(),
+            account_track,
             body,
             deadline,
         )
@@ -464,6 +484,7 @@ mod tests {
             &agent,
             &format!("http://127.0.0.1:{redir_port}/v1internal:loadCodeAssist"),
             "Bearer fake-token",
+            None,
             json!({}),
             Instant::now() + Duration::from_secs(2),
         );

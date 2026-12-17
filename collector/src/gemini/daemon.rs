@@ -380,8 +380,11 @@ pub fn agy_interactive_session(args: &[&[u8]]) -> Option<bool> {
         b"agent",
         b"agents",
         b"changelog",
+        b"conversations",
         b"help",
         b"install",
+        b"login",
+        b"logout",
         b"mcp",
         b"mic-serve",
         b"models",
@@ -389,6 +392,7 @@ pub fn agy_interactive_session(args: &[&[u8]]) -> Option<bool> {
         b"plugins",
         b"remote-control",
         b"update",
+        b"usage",
     ];
     const VALUE_FLAGS: &[&[u8]] = &[
         b"--conversation",
@@ -671,6 +675,10 @@ mod tests {
         assert_eq!(s(&[b"fix the tests"]), Some(false));
         assert_eq!(s(&[b"--", b"models"]), None);
         assert_eq!(s(&[b"models"]), None);
+        assert_eq!(s(&[b"conversations"]), None);
+        assert_eq!(s(&[b"login"]), None);
+        assert_eq!(s(&[b"logout"]), None);
+        assert_eq!(s(&[b"usage"]), None);
         assert_eq!(s(&[b"remote-control", b"start"]), None);
         assert_eq!(s(&[b"mcp", b"list"]), None);
         assert_eq!(s(&[b"-p", b"hello"]), None);

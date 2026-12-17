@@ -11,11 +11,11 @@
 - **Health line.** For example "Remote access healthy" or "5-hour at 92% · 3 remote issues".
 - **Account and plan.** A Max 20x login shows as Ultra, the plan's name since 30 October 2026; the
   login files still say `max`. Google AI Ultra / Pro and Gemini Enterprise tiers come from Code Assist.
-  - Signed out: **Log in…** opens a terminal with `claude auth login`, `codex login` or `agy`.
+  - Signed out: **Log in…** opens a terminal with `claude auth login`, `codex login` or `agy login`.
   - Signed in: **Switch…** asks once, since signing out ends that tool's sessions on this computer.
-    Then it opens a terminal that signs out (`claude auth logout`, `codex logout` or clearing the
-    Antigravity keyring token) and signs in again, so the browser can offer another account. A plain
-    `login` would just approve the account the browser is already signed in to.
+    Then it opens a terminal that signs out (`claude auth logout`, `codex logout` or `agy logout`)
+    and signs in again, so the browser can offer another account. A plain `login` would just
+    approve the account the browser is already signed in to.
   - The widget never handles a login itself: it only reads what Claude Code, Codex and Antigravity
     saved, and the official tools do the signing in.
 - **Plan limits.** A ring per limit window shows:
@@ -129,7 +129,7 @@ The widget is a GNOME Shell extension, and GNOME runs at most one copy of an ext
 | Codex account, limits, tokens, relay | the Codex background service's control socket, `~/.codex/app-server-control/app-server-control.sock` (JSON-RPC `account/read`, `account/rateLimits/read`, `account/usage/read`, `remoteControl/status/read`) |
 | Codex watchdog | `codex-remote-control.service` / `.timer`, its journal, and its note of which other Codex app holds the phone link (`$XDG_RUNTIME_DIR/codex-remote-control-watchdog.held`) |
 | SSH (for the Codex desktop app) | `sshd.service` |
-| Gemini account, plan, limits, credits | Antigravity login in the session keyring (`secret-tool lookup service gemini username antigravity`, or `~/.gemini/antigravity-cli/settings.json` API-key mode) + Code Assist `loadCodeAssist` and `retrieveUserQuotaSummary` (with `retrieveUserQuota` fallback — same endpoints `agy`'s `/usage` calls for both 5-hour and weekly Gemini and Claude & GPT windows; can be turned off with `"gemini_live_limits": false` in `~/.config/ai-tracker/config.json`) |
+| Gemini account, plan, limits, credits | Antigravity login in the session keyring (`secret-tool lookup service gemini username antigravity-unified` when `~/.gemini/antigravity-unified-session` is present, otherwise `username antigravity` with `antigravity-unified` fallback; or `~/.gemini/antigravity-cli/settings.json` API-key mode) + Code Assist `loadCodeAssist` and `retrieveUserQuotaSummary` (with `X-Aicode-Account-Track` for unified OAuth logins and `retrieveUserQuota` fallback — same endpoints `agy`'s `/usage` calls for both 5-hour and weekly Gemini and Claude & GPT windows; can be turned off with `"gemini_live_limits": false` in `~/.config/ai-tracker/config.json`) |
 | Gemini tokens today | transcripts under `~/.gemini/antigravity-cli/brain/**/.system_generated/logs/transcript.jsonl`, scanned incrementally |
 | Gemini remote daemon & sessions | `antigravity-cli-daemon.service` and its journal (`agy remote-control`), plus running interactive `agy` terminal sessions in `/proc` |
 | Rex terminal server *(optional)* | `rex.service` and `rex.socket` (batched in the same `systemctl --user show`), its delegated cgroup `terminal-*` subdirs, running AI CLIs inside Rex panes from the `/proc` scan, and (strictly over a non-activating Rex-owned socket: `--extra-listen unix://…`, or `server.sock` only when `rex.socket` is confirmed absent or masked-and-inactive) an asynchronous read-only `server.status` WebSocket call (`rex.control.v1`) bounded by a single 50 ms monotonic deadline |

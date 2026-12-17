@@ -302,6 +302,23 @@ class Sandbox:
             with open(p, "w") as f:
                 json.dump(obj, f)
 
+    def set_gemini_unified_secret(self, obj, flag=True):
+        p = os.path.join(self.fx, "gemini-secret-unified.json")
+        if obj is None:
+            if os.path.exists(p):
+                os.unlink(p)
+        else:
+            with open(p, "w") as f:
+                json.dump(obj, f)
+        flag_path = self.path(".gemini/antigravity-unified-session")
+        if flag:
+            os.makedirs(os.path.dirname(flag_path), exist_ok=True)
+            with open(flag_path, "wb") as f:
+                pass
+            os.chmod(flag_path, 0o600)
+        elif os.path.lexists(flag_path):
+            os.unlink(flag_path)
+
     def _start_gemini_http(self):
         sb = self
 
@@ -314,7 +331,8 @@ class Sandbox:
                 body = self.rfile.read(length).decode("utf-8", errors="replace")
                 ua = self.headers.get("User-Agent", "")
                 auth = self.headers.get("Authorization", "")
-                sb.gemini_reqs.append({"path": self.path, "ua": ua, "auth": auth, "body": body})
+                track = self.headers.get("X-Aicode-Account-Track")
+                sb.gemini_reqs.append({"path": self.path, "ua": ua, "auth": auth, "track": track, "body": body})
                 if ua != GEMINI_UA:
                     self.send_response(403)
                     self.end_headers()
@@ -460,6 +478,12 @@ case "$*" in
   "lookup service gemini username antigravity")
     if [ -f "{fx}/gemini-secret.json" ]; then
       cat "{fx}/gemini-secret.json"
+    else
+      exit 1
+    fi ;;
+  "lookup service gemini username antigravity-unified")
+    if [ -f "{fx}/gemini-secret-unified.json" ]; then
+      cat "{fx}/gemini-secret-unified.json"
     else
       exit 1
     fi ;;
@@ -1021,6 +1045,79 @@ def _(sb):
     paths = {r["path"] for r in sb.gemini_reqs}
     eq(paths, {"/v1internal:loadCodeAssist", "/v1internal:retrieveUserQuotaSummary"}, "Cloud Code endpoints called")
     assert all(r["ua"] == GEMINI_UA for r in sb.gemini_reqs), sb.gemini_reqs
+    assert all(r["track"] is None for r in sb.gemini_reqs), f"legacy login must not send track header: {sb.gemini_reqs}"
+
+
+@test("Gemini unified OAuth slot: antigravity-unified keyring lookup and X-Aicode-Account-Track header")
+def _(sb):
+    # 1) Active unified session flag + antigravity-unified consumer token
+    sb.set_gemini_secret(None)
+    sb.set_gemini_unified_secret({
+        "token": {
+            "access_token": GEMINI_TOKEN,
+            "refresh_token": GEMINI_REFRESH,
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000000000Z", time.gmtime(NOW + 3600)),
+        },
+        "auth_method": "consumer",
+        "unified": True,
+        "id_token_email": "unified-consumer@example.com",
+    }, flag=True)
+    sb.gemini_reqs.clear()
+    g = last(sb.collect()[0])["gemini"]
+    eq((g["account"]["logged_in"], g["account"]["email"], g["account"]["plan"], g["account"]["auth_method"]),
+       (True, "unified-consumer@example.com", "ultra", "google"), "unified consumer account")
+    eq(len(g["usage"]["windows"]), 4, "unified consumer quota windows")
+    assert sb.gemini_reqs, "expected Cloud Code requests"
+    assert all(r["track"] == "consumer" for r in sb.gemini_reqs), sb.gemini_reqs
+    calls = [c for c in sb.calls_log() if c.startswith("secret-tool ")]
+    eq(calls[-1], "secret-tool lookup service gemini username antigravity-unified", "queried unified slot")
+
+    # 2) Unified business token sends X-Aicode-Account-Track: business
+    sb.set_gemini_unified_secret({
+        "token": {
+            "access_token": GEMINI_TOKEN,
+            "refresh_token": GEMINI_REFRESH,
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000000000Z", time.gmtime(NOW + 3600)),
+        },
+        "auth_method": "business",
+        "unified": True,
+        "id_token_email": "unified-biz@example.com",
+    }, flag=True)
+    sb.gemini_reqs.clear()
+    g_biz = last(sb.collect()[0])["gemini"]
+    eq((g_biz["account"]["logged_in"], g_biz["account"]["email"], g_biz["account"]["auth_method"]),
+       (True, "unified-biz@example.com", "enterprise"), "unified business account")
+    assert sb.gemini_reqs and all(r["track"] == "business" for r in sb.gemini_reqs), sb.gemini_reqs
+
+    # 3) Unified flag present but unified keyring item absent must NOT fall back to a stale legacy entry
+    sb.set_gemini_secret({
+        "token": {
+            "access_token": GEMINI_TOKEN,
+            "refresh_token": GEMINI_REFRESH,
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000000000Z", time.gmtime(NOW + 3600)),
+        },
+        "auth_method": "consumer",
+        "id_token_email": "stale-legacy@example.com",
+    })
+    sb.set_gemini_unified_secret(None, flag=True)
+    g_out = last(sb.collect()[0])["gemini"]
+    eq(g_out["account"]["logged_in"], False, "must not resurrect stale legacy account when unified flag exists")
+
+    # 4) Flag absent + legacy absent + unified present -> fallback finds antigravity-unified and sends track header
+    sb.set_gemini_secret(None)
+    sb.set_gemini_unified_secret({
+        "token": {
+            "access_token": GEMINI_TOKEN,
+            "refresh_token": GEMINI_REFRESH,
+            "expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000000000Z", time.gmtime(NOW + 3600)),
+        },
+        "auth_method": "consumer",
+        "id_token_email": "unified-noflag@example.com",
+    }, flag=False)
+    sb.gemini_reqs.clear()
+    g_fb = last(sb.collect()[0])["gemini"]
+    eq((g_fb["account"]["logged_in"], g_fb["account"]["email"]), (True, "unified-noflag@example.com"), "fallback unified slot")
+    assert sb.gemini_reqs and all(r["track"] == "consumer" for r in sb.gemini_reqs), sb.gemini_reqs
 
 
 @test("Gemini quota summary: 400 project retry, 403/404/empty fallbacks, and global 403 short-circuit")
@@ -1179,6 +1276,7 @@ def _(sb):
             or c == "systemctl is-active sshd"
             or c.startswith("journalctl --user -u ")
             or c == "secret-tool lookup service gemini username antigravity"
+            or c == "secret-tool lookup service gemini username antigravity-unified"
         )
     ]
     eq(bad, [], "unexpected commands")

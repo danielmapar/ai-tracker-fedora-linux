@@ -529,7 +529,7 @@ fn main() {
         {
             let tx = tx.clone();
             s.spawn(move || {
-                let gcreds = load_gemini_creds(gset_ref, live_gemini);
+                let gcreds = load_gemini_creds(h_ref, gset_ref, live_gemini);
                 let acct = gemini_account(&gcreds, last_snap_ref);
                 trace("gemini account: done");
                 let _ = tx.send((Part::GeminiAccount, acct));

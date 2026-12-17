@@ -32,14 +32,6 @@ const switchScript = (logout, login, site) => [
     `printf '\\nPress Enter to close.'; read -r _`,
 ].join('\n');
 
-const geminiSwitchScript = [
-    `secret-tool clear service gemini username antigravity || { printf '\\nSign-out failed. Press Enter to close.'; read -r _; exit 1; }`,
-    `printf '\\nSigned out. Opening the sign-in page: choose the account you want there.\\n'`,
-    `printf 'If it goes straight to the old account, sign out of accounts.google.com in your browser and run: %s\\n\\n' "$0"`,
-    `"$0"`,
-    `printf '\\nPress Enter to close.'; read -r _`,
-].join('\n');
-
 export const TABS = [
     {
         key: 'claude', name: 'Claude', iconFile: 'claude-symbolic.svg',
@@ -55,8 +47,8 @@ export const TABS = [
     },
     {
         key: 'gemini', name: 'Gemini', iconFile: 'gemini-symbolic.svg',
-        fallbackIcons: ['weather-clear-night-symbolic', 'starred-symbolic'], tool: 'agy', login: [],
-        switchScript: geminiSwitchScript,
+        fallbackIcons: ['weather-clear-night-symbolic', 'starred-symbolic'], tool: 'agy', login: ['login'],
+        switchScript: switchScript('logout', 'login', 'accounts.google.com'),
         switchWarning: 'Signs out Gemini (Antigravity) on this computer, then opens sign-in.',
     },
 ];

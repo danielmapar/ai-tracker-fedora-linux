@@ -6,7 +6,13 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt;
+use std::path::Path;
 use zeroize::Zeroizing;
+
+const GEMINI_KEYRING_SERVICE: &str = "gemini";
+const GEMINI_KEYRING_USER_LEGACY: &str = "antigravity";
+const GEMINI_KEYRING_USER_UNIFIED: &str = "antigravity-unified";
+const GEMINI_UNIFIED_SESSION_FLAG: &str = ".gemini/antigravity-unified-session";
 
 pub enum GeminiCreds {
     ApiKey,
@@ -17,6 +23,9 @@ pub enum GeminiCreds {
     OAuth {
         email: Option<String>,
         auth_method: String,
+        /// Account track (`X-Aicode-Account-Track`: `"consumer"` or `"business"`) required by
+        /// Cloud Code for unified Antigravity OAuth sessions; `None` for legacy logins.
+        account_track: Option<&'static str>,
         expiry: Option<i64>,
         /// Kept in zeroizing memory ONLY when live quota checks are enabled; never logged or written.
         access_token: Option<Zeroizing<String>>,
@@ -35,12 +44,14 @@ impl fmt::Debug for GeminiCreds {
             GeminiCreds::OAuth {
                 email,
                 auth_method,
+                account_track,
                 expiry,
                 access_token,
             } => f
                 .debug_struct("GeminiCreds::OAuth")
                 .field("email", email)
                 .field("auth_method", auth_method)
+                .field("account_track", account_track)
                 .field("expiry", expiry)
                 .field("access_token", &access_token.as_ref().map(|_| "<redacted>"))
                 .finish(),
@@ -129,10 +140,31 @@ struct RawGeminiCreds {
     id_token_email: Option<String>,
     #[serde(default)]
     auth_method: Option<String>,
+    #[serde(default)]
+    unified: Option<bool>,
+}
+
+fn resolve_account_track(raw_auth_method: Option<&str>, is_unified: bool) -> Option<&'static str> {
+    if !is_unified {
+        return None;
+    }
+    match raw_auth_method.unwrap_or("").trim() {
+        "business" | "enterprise" => Some("business"),
+        _ => Some("consumer"),
+    }
 }
 
 /// Parse raw keyring JSON directly into minimal typed zeroizing structures (never `serde_json::Value`).
+#[cfg(test)]
 pub(crate) fn parse_gemini_creds_json(raw: &str, with_token: bool) -> GeminiCreds {
+    parse_gemini_creds_json_with_slot(raw, with_token, false)
+}
+
+fn parse_gemini_creds_json_with_slot(
+    raw: &str,
+    with_token: bool,
+    unified_slot: bool,
+) -> GeminiCreds {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return GeminiCreds::SignedOut;
@@ -161,6 +193,8 @@ pub(crate) fn parse_gemini_creds_json(raw: &str, with_token: bool) -> GeminiCred
         .as_deref()
         .map(|s| sanitize_text(s, 256))
         .filter(|s| !s.is_empty());
+    let is_unified = unified_slot || d.unified == Some(true);
+    let account_track = resolve_account_track(d.auth_method.as_deref(), is_unified);
     let auth_method = match d.auth_method.as_deref().unwrap_or("") {
         "consumer" | "" => "google".into(),
         "business" | "enterprise" => "enterprise".into(),
@@ -177,28 +211,26 @@ pub(crate) fn parse_gemini_creds_json(raw: &str, with_token: bool) -> GeminiCred
     GeminiCreds::OAuth {
         email,
         auth_method,
+        account_track,
         expiry,
         access_token,
     }
 }
 
-/// Load Gemini credentials from API key env or keyring, distinguishing verified sign-out
-/// (item not present) from keyring/lookup unavailability.
-pub fn load_gemini_creds(settings: Option<&Value>, with_token: bool) -> GeminiCreds {
-    if settings.and_then(|s| s["modelProvider"].as_str()) == Some("gemini")
-        && env_on("GEMINI_API_KEY")
-    {
-        return GeminiCreds::ApiKey;
-    }
+fn has_unified_session_flag(home: &Path) -> bool {
+    std::fs::symlink_metadata(home.join(GEMINI_UNIFIED_SESSION_FLAG))
+        .is_ok_and(|md| md.file_type().is_file())
+}
+
+fn lookup_gemini_keyring_user(username: &str, with_token: bool) -> GeminiCreds {
     let res = run(&[
         "secret-tool",
         "lookup",
         "service",
-        "gemini",
+        GEMINI_KEYRING_SERVICE,
         "username",
-        "antigravity",
+        username,
     ]);
-    trace("gemini keyring: done");
     let Some((code, raw_out)) = res else {
         return GeminiCreds::Unavailable {
             reason: "Keyring lookup timed out or unavailable",
@@ -213,7 +245,50 @@ pub fn load_gemini_creds(settings: Option<&Value>, with_token: bool) -> GeminiCr
             reason: "Keyring lookup failed",
         };
     }
-    parse_gemini_creds_json(out.as_str(), with_token)
+    parse_gemini_creds_json_with_slot(
+        out.as_str(),
+        with_token,
+        username == GEMINI_KEYRING_USER_UNIFIED,
+    )
+}
+
+fn load_gemini_creds_with<F>(
+    home: &Path,
+    settings: Option<&Value>,
+    with_token: bool,
+    mut lookup: F,
+) -> GeminiCreds
+where
+    F: FnMut(&str, bool) -> GeminiCreds,
+{
+    if settings.and_then(|s| s["modelProvider"].as_str()) == Some("gemini")
+        && env_on("GEMINI_API_KEY")
+    {
+        return GeminiCreds::ApiKey;
+    }
+    if has_unified_session_flag(home) {
+        let creds = lookup(GEMINI_KEYRING_USER_UNIFIED, with_token);
+        trace("gemini keyring (unified): done");
+        return creds;
+    }
+    let legacy = lookup(GEMINI_KEYRING_USER_LEGACY, with_token);
+    if matches!(legacy, GeminiCreds::SignedOut) {
+        let unified = lookup(GEMINI_KEYRING_USER_UNIFIED, with_token);
+        trace("gemini keyring (unified fallback): done");
+        return unified;
+    }
+    trace("gemini keyring: done");
+    legacy
+}
+
+/// Load Gemini credentials from API key env or keyring, distinguishing verified sign-out
+/// (item not present) from keyring/lookup unavailability.
+///
+/// Mirrors Antigravity CLI's slotted keyring storage: when `~/.gemini/antigravity-unified-session`
+/// is present, queries only the unified slot (`username=antigravity-unified`); otherwise queries
+/// the legacy slot (`username=antigravity`) and falls back to `antigravity-unified` if absent.
+pub fn load_gemini_creds(home: &Path, settings: Option<&Value>, with_token: bool) -> GeminiCreds {
+    load_gemini_creds_with(home, settings, with_token, lookup_gemini_keyring_user)
 }
 
 pub fn gemini_account(creds: &GeminiCreds, last_snap: Option<&Value>) -> Value {
@@ -349,6 +424,7 @@ mod tests {
         let bob = GeminiCreds::OAuth {
             email: Some("bob@example.com".into()),
             auth_method: "google".into(),
+            account_track: None,
             expiry: None,
             access_token: None,
         };
@@ -362,10 +438,145 @@ mod tests {
         let alice = GeminiCreds::OAuth {
             email: Some("alice@example.com".into()),
             auth_method: "google".into(),
+            account_track: None,
             expiry: None,
             access_token: None,
         };
         let alice_acct = gemini_account(&alice, Some(&prev));
         assert_eq!(alice_acct["plan"], "ultra");
+    }
+
+    #[test]
+    fn gemini_unified_slot_and_account_track_resolution() {
+        use crate::cache::unique_test_dir;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let consumer_unified = json!({
+            "id_token_email": "uni@example.com",
+            "auth_method": "consumer",
+            "unified": true,
+            "token": { "access_token": "fake-uni", "refresh_token": "fake-ref" }
+        })
+        .to_string();
+        match parse_gemini_creds_json(&consumer_unified, true) {
+            GeminiCreds::OAuth {
+                email,
+                auth_method,
+                account_track,
+                ..
+            } => {
+                assert_eq!(email.as_deref(), Some("uni@example.com"));
+                assert_eq!(auth_method, "google");
+                assert_eq!(account_track, Some("consumer"));
+            }
+            other => panic!("expected consumer unified OAuth, got {other:?}"),
+        }
+
+        let business_unified = json!({
+            "id_token_email": "biz@example.com",
+            "auth_method": "business",
+            "unified": true,
+            "token": { "access_token": "fake-biz" }
+        })
+        .to_string();
+        match parse_gemini_creds_json(&business_unified, true) {
+            GeminiCreds::OAuth {
+                auth_method,
+                account_track,
+                ..
+            } => {
+                assert_eq!(auth_method, "enterprise");
+                assert_eq!(account_track, Some("business"));
+            }
+            other => panic!("expected business unified OAuth, got {other:?}"),
+        }
+
+        // Legacy entry without unified flag/slot has account_track == None; unified_slot forces Some("consumer").
+        let no_flag = json!({
+            "id_token_email": "plain@example.com",
+            "auth_method": "consumer",
+            "token": { "access_token": "fake-plain" }
+        })
+        .to_string();
+        match parse_gemini_creds_json_with_slot(&no_flag, true, false) {
+            GeminiCreds::OAuth { account_track, .. } => assert_eq!(account_track, None),
+            other => panic!("expected legacy OAuth, got {other:?}"),
+        }
+        match parse_gemini_creds_json_with_slot(&no_flag, true, true) {
+            GeminiCreds::OAuth { account_track, .. } => {
+                assert_eq!(account_track, Some("consumer"))
+            }
+            other => panic!("expected unified-slot OAuth, got {other:?}"),
+        }
+
+        // Slotted lookup order with and without ~/.gemini/antigravity-unified-session
+        let dir = unique_test_dir("au-gemini-slot");
+        fs::create_dir_all(dir.join(".gemini")).unwrap();
+
+        // 1) No flag + legacy present -> queries ONLY legacy slot
+        let mut calls = Vec::new();
+        let res = load_gemini_creds_with(&dir, None, true, |user, _| {
+            calls.push(user.to_string());
+            if user == GEMINI_KEYRING_USER_LEGACY {
+                parse_gemini_creds_json_with_slot(&no_flag, true, false)
+            } else {
+                GeminiCreds::SignedOut
+            }
+        });
+        assert_eq!(calls, vec![GEMINI_KEYRING_USER_LEGACY]);
+        assert!(matches!(
+            res,
+            GeminiCreds::OAuth {
+                account_track: None,
+                ..
+            }
+        ));
+
+        // 2) No flag + legacy absent + unified present -> falls back to unified slot
+        let mut calls = Vec::new();
+        let res = load_gemini_creds_with(&dir, None, true, |user, _| {
+            calls.push(user.to_string());
+            if user == GEMINI_KEYRING_USER_UNIFIED {
+                parse_gemini_creds_json_with_slot(&consumer_unified, true, true)
+            } else {
+                GeminiCreds::SignedOut
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![GEMINI_KEYRING_USER_LEGACY, GEMINI_KEYRING_USER_UNIFIED]
+        );
+        assert!(matches!(
+            res,
+            GeminiCreds::OAuth {
+                account_track: Some("consumer"),
+                ..
+            }
+        ));
+
+        // 3) Regular unified session flag present -> queries ONLY unified slot; never resurrects legacy!
+        let flag_path = dir.join(GEMINI_UNIFIED_SESSION_FLAG);
+        fs::write(&flag_path, b"").unwrap();
+        let mut calls = Vec::new();
+        let res = load_gemini_creds_with(&dir, None, true, |user, _| {
+            calls.push(user.to_string());
+            if user == GEMINI_KEYRING_USER_LEGACY {
+                parse_gemini_creds_json_with_slot(&no_flag, true, false)
+            } else {
+                GeminiCreds::SignedOut
+            }
+        });
+        assert_eq!(calls, vec![GEMINI_KEYRING_USER_UNIFIED]);
+        assert!(matches!(res, GeminiCreds::SignedOut));
+
+        // 4) Symlink at flag path is rejected by symlink_metadata().is_file()
+        fs::remove_file(&flag_path).unwrap();
+        let target = dir.join(".gemini/real-file");
+        fs::write(&target, b"").unwrap();
+        symlink(&target, &flag_path).unwrap();
+        assert!(!has_unified_session_flag(&dir));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

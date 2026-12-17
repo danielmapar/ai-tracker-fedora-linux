@@ -490,12 +490,12 @@ function defineTests(ext) {
         eq(terminalArgs().slice(1), ['-e', 'codex', 'login'], 'terminal command');
     });
 
-    test('Account', 'signed out of Gemini: "Log in…" runs agy', async c => {
+    test('Account', 'signed out of Gemini: "Log in…" runs agy login', async c => {
         await c.show('loggedout', 'gemini');
         c.expectText(/Log in to Antigravity to see your limits/);
         await c.click(/^Log in…/, 'Gemini log in');
         await waitFor(() => exists(`${SC}/terminal-last.args`), 'a terminal');
-        eq(terminalArgs().slice(1), ['-e', 'agy'], 'terminal command');
+        eq(terminalArgs().slice(1), ['-e', 'agy', 'login'], 'terminal command');
     });
 
     test('Account', '"Switch…" asks first: the first click warns and runs nothing', async c => {
@@ -554,7 +554,7 @@ function defineTests(ext) {
         eq(a[5], 'codex', 'tool');
     });
 
-    test('Account', 'the Gemini switch clears the keyring login first, then opens agy; stops if sign-out fails', async c => {
+    test('Account', 'the Gemini switch signs out with agy logout first, then signs in with agy login; stops if sign-out fails', async c => {
         await c.show('healthy', 'gemini');
         await c.click(/^Switch…/);
         c.expectText(/Signs out Gemini \(Antigravity\) on this computer, then opens sign-in\./);
@@ -566,17 +566,15 @@ function defineTests(ext) {
         const binDir = `${HOME}/fake-gemini-switch`;
         GLib.mkdir_with_parents(binDir, 0o755);
         const calls = `${binDir}/calls`;
-        write(`${binDir}/secret-tool`, `#!/bin/sh\necho "secret-tool $*" >> ${calls}\n[ -f ${binDir}/fail ] && exit 1\nexit 0\n`);
-        write(`${binDir}/agy`, `#!/bin/sh\necho "agy $*" >> ${calls}\nexit 0\n`);
-        GLib.chmod(`${binDir}/secret-tool`, 0o755);
+        write(`${binDir}/agy`, `#!/bin/sh\necho "agy $*" >> ${calls}\n[ "$*" = "logout" ] && [ -f ${binDir}/fail ] && exit 1\nexit 0\n`);
         GLib.chmod(`${binDir}/agy`, 0o755);
         write(calls, '');
         let r = await runCommand(['env', `PATH=${binDir}:/usr/bin:/bin`, 'sh', '-c', script, `${binDir}/agy`]);
-        eq(readText(calls).trim().split('\n'), ['secret-tool clear service gemini username antigravity', 'agy'], 'commands run');
+        eq(readText(calls).trim().split('\n'), ['agy logout', 'agy login'], 'commands run');
         write(calls, '');
         write(`${binDir}/fail`, '1');
         r = await runCommand(['env', `PATH=${binDir}:/usr/bin:/bin`, 'sh', '-c', script, `${binDir}/agy`]);
-        eq(readText(calls).trim().split('\n'), ['secret-tool clear service gemini username antigravity'], 'stops when sign-out fails');
+        eq(readText(calls).trim().split('\n'), ['agy logout'], 'stops when sign-out fails');
         ok(/Sign-out failed/.test(r.out) && r.status !== 0, 'reports sign-out failure');
     });
 
