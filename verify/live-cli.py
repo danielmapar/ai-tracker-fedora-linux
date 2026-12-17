@@ -121,7 +121,6 @@ def check():
     require(COLLECTOR.is_file(), "build the release collector first")
     claude = json.loads(run("claude", "auth", "status", "--json"))
     run("codex", "login", "status")
-    groups = json.loads(run("agy", "usage", "--json"))["command"]["data"]["groups"]
     start = time.monotonic()
     frames = [json.loads(line) for line in run(str(COLLECTOR), "--stream").splitlines()]
     elapsed = time.monotonic() - start
@@ -155,6 +154,11 @@ def check():
     print("PASS Claude identity, plan, quota ownership and local token arithmetic")
     check_codex(data["codex"])
     if not data["gemini"]["usage"].get("off"):
+        key = data["gemini"]["account"].get("account_id")
+        require(key and data["gemini"]["usage"].get("account_id") == key, "Gemini quota ownership")
+        # Run the reference CLI last. It can renew the session and mask a
+        # collector that cannot recover on its own after an idle period.
+        groups = json.loads(run("agy", "usage", "--json"))["command"]["data"]["groups"]
         live = {w["label"]: w for w in data["gemini"]["usage"]["windows"]}
         buckets = [b for group in groups for b in group["buckets"]]
         require(buckets, "AGY returned no quota buckets")

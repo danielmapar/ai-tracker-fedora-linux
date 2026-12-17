@@ -447,7 +447,9 @@ fn main() {
                 let acct = gemini_account(&gcreds, last_snap_ref);
                 trace("gemini account: done");
                 let _ = tx.send((Part::GeminiAccount, acct));
-                let usage = gemini_usage(&gcreds, live_gemini);
+                let usage = gemini_usage(&gcreds, live_gemini, |current| {
+                    let _ = tx.send((Part::GeminiAccount, gemini_account(current, last_snap_ref)));
+                });
                 trace("gemini usage: done");
                 let _ = tx.send((Part::GeminiUsage, usage));
             });

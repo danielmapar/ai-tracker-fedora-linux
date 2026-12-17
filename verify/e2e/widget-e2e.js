@@ -1999,6 +1999,11 @@ function defineTests(ext) {
                 pools.push(a.has_style_class_name('au-pool-partner') ? 'partner' : 'gemini');
         });
         eq(pools, ['gemini', 'partner'], 'Gemini and Claude & GPT pool cards');
+        // The real collector fixture starts with an expired AGY session.
+        for (const pct of [22, 46, 35, 70])
+            c.expectText(new RegExp(`^${pct}%$`, 'm'), 'live quota after automatic renewal');
+        c.expectText(/^500$/m, 'fresh credits after renewal');
+        c.expectNoText(/Login token expired|Could not renew|Saved numbers from|Limits unavailable/);
         c.expectText(/from cache/);
     });
 

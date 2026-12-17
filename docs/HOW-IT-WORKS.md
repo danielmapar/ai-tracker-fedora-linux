@@ -23,6 +23,12 @@ Claude and Gemini counts describe this machine, including work done under other 
 
 Claude's account and organization determine which saved quotas can appear. A model such as Fable can reach its own limit while the overall weekly quota still has room. Each Gemini gauge shows the reset time of the bucket that supplied its percentage. An absent credit balance stays hidden.
 
+### Google session renewal
+
+The collector uses a valid Google access token directly. If the token expires, is missing from a renewable session, or Google returns HTTP 401, it can run `agy usage --json` once in the background. It checks for AGY in `~/.local/bin`, `/usr/local/bin` and `/usr/bin`. AGY manages its own refresh token. The tracker never runs login or logout during collection.
+
+The CLI has seven seconds to finish. Its output is discarded because the quota response does not identify the account. The collector checks the keyring again and requests fresh limits, plan and credits from Google only for the same identity and account type. With caching enabled, collectors share a lock and a one-minute cooldown keyed by an account fingerprint. A failed renewal keeps the last matching reading marked with its original time. Offline mode, disabled live limits, API keys, HTTP 403 and rate limits do not trigger renewal.
+
 ## Streaming and performance
 
 The extension preloads the last snapshot asynchronously. Opening the menu or clicking **Refresh** runs `agent-usage --stream`. After an explicit action the extension can request a follow-up reading. Countdown updates do not fetch data.
@@ -64,4 +70,4 @@ The visual walkthrough checks the exact screenshot set in `verify/out/`. Widget 
 These checks use your current logins and local files. They are separate from the sandboxed suite. Build the release collector first.
 
 - Run `python3 -I verify/bench-local.py` to measure 30 warm offline runs using a temporary cache. Add `--baseline /path/to/previous/agent-usage` to alternate with a trusted older build. The comparison checks transcript file counts and daily token totals without printing them. Pause active CLI work for a consistent comparison.
-- Run `python3 -I verify/live-cli.py` with all three CLIs signed in to check live account and usage formats. It checks Claude's organization and plan, local token arithmetic and Codex's workspace, plan, credits and dated totals. It compares quota percentages and reset times with separate Codex and AGY CLI readings, allowing one percentage point of drift. Finally, it sends the same snapshot to the widget's view models in GJS through a private pipe to check the displayed fields. The tracker respects its live limit settings. The separate AGY command always contacts Google.
+- Run `python3 -I verify/live-cli.py` with all three CLIs signed in to check live account and usage formats. It checks Claude's organization and plan, local token arithmetic and Codex's workspace, plan, credits and dated totals. It compares quota percentages and reset times with separate Codex and AGY CLI readings, allowing one percentage point of drift. Finally, it sends the same snapshot to the widget's view models in GJS through a private pipe to check the displayed fields. The AGY comparison runs after the collector so it cannot mask an expired session. It is skipped when Gemini live limits are off.

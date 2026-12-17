@@ -1,6 +1,7 @@
 //! Gemini live quota HTTP client (pinned origin, zero redirects, synthetic-only loopback gate).
 
-use super::credentials::GeminiCreds;
+use super::credentials::{oauth_key, GeminiCreds};
+use super::refresh::{renew, Renewal};
 use super::windows::{
     gemini_credits, gemini_plan, gemini_project_id, gemini_summary_windows, gemini_windows,
 };
@@ -160,9 +161,8 @@ fn gemini_post(
 
 fn gemini_http_error(err: GeminiHttpErr) -> Value {
     let msg = match err {
-        GeminiHttpErr::Status(401 | 403) => {
-            "Login token rejected. Use any Antigravity session and it renews.".into()
-        }
+        GeminiHttpErr::Status(401) => "Could not renew Google access. Retry in a minute. If this continues, check `agy usage` in a terminal.".into(),
+        GeminiHttpErr::Status(403) => "Google rejected quota access for this account (HTTP 403).".into(),
         GeminiHttpErr::Status(429) => {
             "Google is rate-limiting quota checks. Try Refresh again in a minute.".into()
         }
@@ -176,7 +176,11 @@ fn gemini_http_error(err: GeminiHttpErr) -> Value {
     json!({ "error": msg })
 }
 
-pub fn gemini_usage(creds: &GeminiCreds, live: bool) -> Value {
+pub fn gemini_usage(
+    creds: &GeminiCreds,
+    live: bool,
+    on_change: impl FnOnce(&GeminiCreds),
+) -> Value {
     match creds {
         GeminiCreds::ApiKey => json!({ "windows": [], "credits": Value::Null }),
         GeminiCreds::SignedOut => {
@@ -193,51 +197,73 @@ pub fn gemini_usage(creds: &GeminiCreds, live: bool) -> Value {
                 json!({ "error": reason, "observation": ObservationState::Unavailable })
             }
         }
-        GeminiCreds::OAuth {
-            email,
-            account_track,
-            expiry,
-            access_token,
-            ..
-        } => {
+        GeminiCreds::OAuth { .. } => {
             if !live {
                 return json!({ "off": true });
             }
-            let v = gemini_usage_live(
-                *expiry,
-                access_token.as_deref().map(String::as_str),
-                *account_track,
-            );
+            // Keep the entire renewal + retry within the widget's refresh budget.
+            let deadline = Instant::now() + Duration::from_secs(18);
+            let result = if is_offline() {
+                Ok(super::gemini_unreachable())
+            } else {
+                match gemini_usage_live(creds, deadline) {
+                    Err(GeminiHttpErr::Status(401)) => match renew(creds, deadline) {
+                        Renewal::Retry(fresh) => gemini_usage_live(&fresh, deadline),
+                        Renewal::Changed(current) => {
+                            on_change(&current);
+                            // Never include the previous account's cached plan or limits.
+                            return match current {
+                                GeminiCreds::SignedOut => {
+                                    json!({"error": "Not signed in to Gemini (Antigravity)"})
+                                }
+                                GeminiCreds::ApiKey => {
+                                    json!({"windows": [], "credits": Value::Null})
+                                }
+                                _ => {
+                                    json!({"error": "Google account changed. Refresh to check its limits."})
+                                }
+                            };
+                        }
+                        Renewal::Unverified => Ok(
+                            json!({"error": "Could not verify the Google session. Try Refresh again."}),
+                        ),
+                        Renewal::Unavailable => Err(GeminiHttpErr::Status(401)),
+                    },
+                    other => other,
+                }
+            };
+            let v = result.unwrap_or_else(gemini_http_error);
             let ok = v.get("windows").is_some();
-            let acct = email.as_deref().and_then(AccountIdentity::email);
+            let acct = oauth_key(creds).map(AccountIdentity::Id);
             with_last_good("gemini-usage-last.json", v, ok, acct.as_ref())
         }
     }
 }
 
-fn gemini_usage_live(
-    expiry: Option<i64>,
-    access_token: Option<&str>,
-    account_track: Option<&str>,
-) -> Value {
-    if expiry.is_some_and(|exp| exp < now()) {
-        return json!({ "error": "Login token expired. Use any Antigravity session and it renews." });
-    }
-    let Some(token) = access_token else {
-        return json!({ "error": "Not signed in to Gemini (Antigravity)" });
+fn gemini_usage_live(creds: &GeminiCreds, deadline: Instant) -> Result<Value, GeminiHttpErr> {
+    let GeminiCreds::OAuth {
+        expiry,
+        access_token: Some(token),
+        account_track,
+        ..
+    } = creds
+    else {
+        return Err(GeminiHttpErr::Status(401));
     };
-    if is_offline() {
-        return json!({ "error": "offline (AGENT_USAGE_OFFLINE)" });
+    if expiry.is_some_and(|exp| exp <= now()) {
+        return Err(GeminiHttpErr::Status(401));
     }
+    let account_track = *account_track;
+    let token = token.as_str();
     let override_url = std::env::var("AGENT_USAGE_GEMINI_URL").ok();
     let (base, is_loopback) = match resolve_gemini_base_url(override_url.as_deref(), token) {
         Ok(pair) => pair,
-        Err(msg) => return json!({ "error": msg }),
+        Err(msg) => return Ok(json!({ "error": msg })),
     };
     let agent = http_agent(!is_loopback);
     let auth = Zeroizing::new(format!("Bearer {token}"));
     let summary_url = format!("{base}/v1internal:retrieveUserQuotaSummary");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = deadline.min(Instant::now() + TIMEOUT);
     let mut requested_at = now();
     let (lca_res, sum_res) = thread::scope(|s| {
         let lca = s.spawn(|| {
@@ -315,7 +341,7 @@ fn gemini_usage_live(
                         | GeminiHttpErr::Redirect(_)
                         | GeminiHttpErr::Network),
                     ) => {
-                        return gemini_http_error(err);
+                        return Err(err);
                     }
                     Err(_) => w,
                 }
@@ -326,15 +352,12 @@ fn gemini_usage_live(
             | GeminiHttpErr::Redirect(_)
             | GeminiHttpErr::Network),
         ) => {
-            return gemini_http_error(err);
+            return Err(err);
         }
         Err(GeminiHttpErr::Status(403)) if lca_auth_rejected => {
-            return gemini_http_error(GeminiHttpErr::Status(403));
+            return Err(GeminiHttpErr::Status(403));
         }
-        Err(_) => match fetch_fallback() {
-            Ok(fb) => fb,
-            Err(err) => return gemini_http_error(err),
-        },
+        Err(_) => fetch_fallback()?,
     };
 
     let capped = cap_usage_windows(windows);
@@ -346,7 +369,7 @@ fn gemini_usage_live(
         "plan": plan,
     });
     attach_capped_window_meta(&mut out, &capped);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -443,6 +443,29 @@ echo "claude $*" >> {calls}
 case "$*" in "auth status --json") echo '{{"loggedIn": false}}' ;; *) exit 1 ;; esac
 """)
         os.makedirs(self.path(".local/bin"), exist_ok=True)
+        # Never run a real AGY installation in this sandbox. The simulated
+        # usage command can rotate the fixture login, fail or stall.
+        self.write(".local/bin/agy", f"""#!/bin/sh
+echo "agy $*" >> "{calls}"
+[ "$*" = "usage --json" ] || exit 2
+[ ! -t 0 ] && [ -z "$DISPLAY$WAYLAND_DISPLAY" ] && [ "$BROWSER" = /usr/bin/false ] || exit 3
+echo 'CLI-PRIVATE-OUTPUT'
+echo 'CLI-PRIVATE-ERROR' >&2
+if [ -f "{fx}/agy.lock" ]; then echo 2 > "{fx}/secret-tool.exit"; exit 1; fi
+if [ -f "{fx}/agy.signed-out" ]; then rm -f "{fx}/gemini-secret.json"; exit 1; fi
+if [ -f "{fx}/agy.block" ]; then
+    echo $$ > "{fx}/agy.pid"
+    exec sleep 30
+fi
+if [ -f "{fx}/agy.delay" ]; then sleep "$(cat "{fx}/agy.delay")"; fi
+for slot in gemini-secret gemini-secret-unified; do
+    if [ -f "{fx}/$slot.next" ]; then
+        mv "{fx}/$slot.next" "{fx}/$slot.json"
+        exit 0
+    fi
+done
+exit 1
+""", 0o755)
         with open(self.path(".local/bin/codex"), "w") as f:
             f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fake_codex.py \"$@\"\n")
         os.chmod(self.path(".local/bin/codex"), 0o755)
@@ -705,7 +728,11 @@ def last(frames):
 def _(sb):
     # OpenAI-backed calls take a while: they must arrive in later frames, not hold up the first.
     sb.set_codex({"slow": {"account/rateLimits/read": 0.3, "account/usage/read": 0.6}})
+    # Exercise the actual expiry recovery path in the GNOME contract fixture.
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -60))
+    prepare_renewal(sb, oauth_fixture())
     frames, first, total = sb.collect("--stream")
+    eq(agy_calls(sb), ["agy usage --json"], "session renewed during widget refresh")
     assert "codex.tokens" in frames[0]["pending"], frames[0]["pending"]
     assert total > 0.55, f"whole run {total:.2f} s: the slow call was not waited for"
     assert len(frames) >= 2, f"only {len(frames)} frame(s)"
@@ -926,6 +953,194 @@ def _(sb):
     g_fb = last(sb.collect()[0])["gemini"]
     eq((g_fb["account"]["logged_in"], g_fb["account"]["email"]), (True, "unified-noflag@example.com"), "fallback unified slot")
     assert sb.gemini_reqs and all(r["track"] == "consumer" for r in sb.gemini_reqs), sb.gemini_reqs
+
+
+def oauth_fixture(access=GEMINI_TOKEN, expires=3600, email="gemini-user@example.com", method="consumer"):
+    return {"token": {"access_token": access, "refresh_token": GEMINI_REFRESH, "expiry": iso(NOW + expires)},
+            "auth_method": method, "id_token_email": email}
+
+
+def agy_calls(sb):
+    return [c for c in sb.calls_log() if c.startswith("agy ")]
+
+
+def prepare_renewal(sb, new, unified=False):
+    name = "gemini-secret-unified.next" if unified else "gemini-secret.next"
+    with open(os.path.join(sb.fx, name), "w") as f:
+        json.dump(new, f)
+
+
+@test("Gemini expired OAuth: AGY renews without interaction and direct API reads resume")
+def _(sb):
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -60))
+    prepare_renewal(sb, oauth_fixture())
+    frames, _, _ = sb.collect("--stream", DISPLAY=":99", WAYLAND_DISPLAY="test", AGENT_USAGE_TRACE="1")
+    g = last(frames)["gemini"]
+    eq(agy_calls(sb), ["agy usage --json"], "single noninteractive refresh")
+    eq((g["account"]["plan"], g["usage"]["credits"], len(g["usage"]["windows"])),
+       ("ultra", 500, 4), "fresh plan, credits and all windows")
+    assert "stale" not in g["usage"] and g["usage"]["fetched_at"] >= NOW
+    assert len(sb.gemini_reqs) == 2 and all(r["auth"] == f"Bearer {GEMINI_TOKEN}" for r in sb.gemini_reqs)
+    output = json.dumps(frames) + sb.last_stderr
+    for private in ("CLI-PRIVATE", GEMINI_TOKEN, GEMINI_REFRESH, "fake-expired"):
+        assert private not in output
+    sb.collect()
+    eq(agy_calls(sb), ["agy usage --json"], "valid token skips CLI")
+
+
+@test("Gemini unified refresh-only login: one CLI renewal across simultaneous collectors")
+def _(sb):
+    from concurrent.futures import ThreadPoolExecutor
+    sb.set_gemini_unified_secret(oauth_fixture(None, method="business"))
+    prepare_renewal(sb, oauth_fixture(method="business"), unified=True)
+    with open(os.path.join(sb.fx, "agy.delay"), "w") as f:
+        f.write("0.35")
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: sb.collect("--stream"), range(2)))
+    for frames, first, _ in results:
+        assert first < 0.30 and "gemini.usage" in frames[0]["pending"]
+        eq(len(last(frames)["gemini"]["usage"]["windows"]), 4, "both readers get fresh quota")
+    eq(agy_calls(sb), ["agy usage --json"], "no concurrent refresh races")
+    assert all(r["track"] == "business" for r in sb.gemini_reqs)
+
+
+@test("Gemini 401 renews once, failed renewal backs off and retains dated same-account limits")
+def _(sb):
+    sb.set_gemini_secret(oauth_fixture("fake-revoked"))
+    prepare_renewal(sb, oauth_fixture())
+    g = last(sb.collect()[0])["gemini"]
+    eq(g["usage"]["credits"], 500, "401 retry used new access token")
+    eq(agy_calls(sb), ["agy usage --json"], "401 renewal count")
+    eq(len(sb.gemini_reqs), 4, "one original request pair and one retry")
+    os.unlink(sb.path(".cache/agent-usage/gemini-renewal.json"))
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -1))
+    sb.gemini_reqs.clear()
+    for _ in range(2):
+        usage = last(sb.collect()[0])["gemini"]["usage"]
+        assert "renew" in usage["error"] and "logout" not in usage["error"]
+        eq(usage["stale"]["fetched_at"], g["usage"]["fetched_at"], "old reading stays dated")
+    eq(len(agy_calls(sb)), 2, "failed renewal has a cooldown")
+    eq(sb.gemini_reqs, [], "never send expired tokens")
+    cooldown = ".cache/agent-usage/gemini-renewal.json"
+    with open(sb.path(cooldown)) as f:
+        saved = json.load(f)
+    saved["at"] -= 61
+    sb.write(cooldown, saved, 0o600)
+    prepare_renewal(sb, oauth_fixture())
+    usage = last(sb.collect()[0])["gemini"]["usage"]
+    eq(usage["credits"], 500, "next refresh recovers when cooldown expires")
+    assert "stale" not in usage
+
+
+@test("Gemini keyring lock after AGY is distinct from sign-out and a changed account")
+def _(sb):
+    previous = last(sb.collect()[0])["gemini"]
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -1))
+    open(os.path.join(sb.fx, "agy.lock"), "w").close()
+    g = last(sb.collect("--stream")[0])["gemini"]
+    eq(g["account"], previous["account"], "keep the account verified before renewal")
+    assert "verify" in g["usage"]["error"] and "changed" not in g["usage"]["error"]
+    eq(g["usage"]["stale"]["fetched_at"], previous["usage"]["fetched_at"], "dated matching reading")
+    for name in ("agy.lock", "secret-tool.exit"):
+        os.unlink(os.path.join(sb.fx, name))
+    os.unlink(sb.path(".cache/agent-usage/gemini-renewal.json"))
+    open(os.path.join(sb.fx, "agy.signed-out"), "w").close()
+    g = last(sb.collect("--stream")[0])["gemini"]
+    assert not g["account"]["logged_in"] and g["account"]["observation"] == "verified"
+    assert "stale" not in g["usage"] and "changed" not in g["usage"]["error"]
+
+
+@test("Gemini unchanged rejected access token is never sent a second time")
+def _(sb):
+    sb.set_gemini_secret(oauth_fixture("fake-revoked"))
+    g = last(sb.collect()[0])["gemini"]
+    assert "renew" in g["usage"]["error"]
+    eq(len(sb.gemini_reqs), 2, "no retry of the rejected token")
+    eq(agy_calls(sb), ["agy usage --json"], "at most one renewal")
+
+
+@test("Gemini cancelling a collector stops its detached AGY subprocess")
+def _(sb):
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -1))
+    open(os.path.join(sb.fx, "agy.block"), "w").close()
+    pid_file = os.path.join(sb.fx, "agy.pid")
+    p = subprocess.Popen([BIN, "--stream"], env=sb.env(), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if os.path.exists(pid_file) and os.path.getsize(pid_file):
+                break
+            time.sleep(0.02)
+        with open(pid_file) as f:
+            pid = int(f.read())
+    finally:
+        p.kill()
+        p.wait(timeout=2)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().split()[2] == "Z":
+                    return
+        except FileNotFoundError:
+            return
+        time.sleep(0.02)
+    raise AssertionError("AGY still running after collector was cancelled")
+
+
+@test("Gemini blocked renewal times out and leaves the stream usable")
+def _(sb):
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -60))
+    with open(os.path.join(sb.fx, "agy.delay"), "w") as f:
+        f.write("30")
+    frames, first, elapsed = sb.collect("--stream", timeout=12)
+    assert first < 0.30 and elapsed < 10, (first, elapsed)
+    eq(agy_calls(sb), ["agy usage --json"], "one bounded renewal")
+    eq(last(frames)["pending"], [], "no hanging parts")
+    assert "renew" in last(frames)["gemini"]["usage"]["error"]
+    assert not sb.gemini_reqs
+
+
+@test("Gemini account or track change during renewal discards previous quotas")
+def _(sb):
+    sb.collect()
+    sb.gemini_reqs.clear()
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -60))
+    prepare_renewal(sb, oauth_fixture(email="other@example.com"))
+    frames, _, _ = sb.collect("--stream")
+    g = last(frames)["gemini"]
+    eq(g["account"]["email"], "other@example.com", "report current login")
+    assert "changed" in g["usage"]["error"]
+    assert "stale" not in g["usage"] and not g["account"]["plan"]
+    sb.set_gemini_unified_secret(oauth_fixture("fake-expired", -60, email="other@example.com"))
+    prepare_renewal(sb, oauth_fixture(email="other@example.com", method="business"), unified=True)
+    g = last(sb.collect()[0])["gemini"]
+    assert "changed" in g["usage"]["error"] and "stale" not in g["usage"]
+    eq(sb.gemini_reqs, [], "no requests on behalf of a changed account")
+    # Same email, previously working business login, now a consumer account.
+    previous = last(sb.collect()[0])["gemini"]
+    sb.set_gemini_unified_secret(oauth_fixture(email="other@example.com"))
+    g = last(sb.collect("--offline")[0])["gemini"]
+    assert previous["account"]["account_id"] != g["account"]["account_id"]
+    assert not g["account"]["plan"] and "stale" not in g["usage"]
+
+
+@test("Gemini offline, disabled, API key, signed out, 403 and 429 never run AGY")
+def _(sb):
+    for code in (403, 429, 503):
+        sb.gemini_cfg["status"] = code
+        sb.collect()
+    sb.set_gemini_secret(oauth_fixture("fake-expired", -60))
+    sb.collect("--offline")
+    sb.write(".config/ai-tracker/config.json", {"gemini_live_limits": False})
+    sb.collect()
+    sb.write(".config/ai-tracker/config.json", {"gemini_live_limits": True})
+    sb.write(".gemini/antigravity-cli/settings.json", {"modelProvider": "gemini"})
+    sb.collect(GEMINI_API_KEY="AIzaSyFakeKey")
+    sb.set_gemini_secret(None)
+    sb.collect()
+    eq(agy_calls(sb), [], "no AGY call")
 
 
 @test("Gemini quota summary: 400 project retry, 403/404/empty fallbacks, and global 403 short-circuit")

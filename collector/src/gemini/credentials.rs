@@ -1,12 +1,14 @@
 //! Gemini (Google Antigravity CLI) credentials, zeroized token handling, and account state.
 
+use crate::cache::AccountIdentity;
 use crate::part::{account_identity_key, ObservationState};
-use crate::system::{env_on, parse_iso, run, sanitize_text, trace};
+use crate::system::{env_on, parse_iso, run_timeout, sanitize_text, trace, TIMEOUT};
 use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt;
 use std::path::Path;
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 const GEMINI_KEYRING_SERVICE: &str = "gemini";
@@ -27,6 +29,8 @@ pub enum GeminiCreds {
         /// Cloud Code for unified Antigravity OAuth sessions; `None` for legacy logins.
         account_track: Option<&'static str>,
         expiry: Option<i64>,
+        // Presence only. AGY owns the refresh credential and rotates it itself.
+        can_refresh: bool,
         /// Kept in zeroizing memory ONLY when live quota checks are enabled; never logged or written.
         access_token: Option<Zeroizing<String>>,
     },
@@ -47,6 +51,7 @@ impl fmt::Debug for GeminiCreds {
                 account_track,
                 expiry,
                 access_token,
+                ..
             } => f
                 .debug_struct("GeminiCreds::OAuth")
                 .field("email", email)
@@ -213,6 +218,7 @@ fn parse_gemini_creds_json_with_slot(
         auth_method,
         account_track,
         expiry,
+        can_refresh: has_refresh,
         access_token,
     }
 }
@@ -222,15 +228,18 @@ fn has_unified_session_flag(home: &Path) -> bool {
         .is_ok_and(|md| md.file_type().is_file())
 }
 
-fn lookup_gemini_keyring_user(username: &str, with_token: bool) -> GeminiCreds {
-    let res = run(&[
-        "secret-tool",
-        "lookup",
-        "service",
-        GEMINI_KEYRING_SERVICE,
-        "username",
-        username,
-    ]);
+fn lookup_gemini_keyring_user(username: &str, with_token: bool, deadline: Instant) -> GeminiCreds {
+    let res = run_timeout(
+        &[
+            "secret-tool",
+            "lookup",
+            "service",
+            GEMINI_KEYRING_SERVICE,
+            "username",
+            username,
+        ],
+        deadline.saturating_duration_since(Instant::now()),
+    );
     let Some((code, raw_out)) = res else {
         return GeminiCreds::Unavailable {
             reason: "Keyring lookup timed out or unavailable",
@@ -288,7 +297,42 @@ where
 /// is present, queries only the unified slot (`username=antigravity-unified`); otherwise queries
 /// the legacy slot (`username=antigravity`) and falls back to `antigravity-unified` if absent.
 pub fn load_gemini_creds(home: &Path, settings: Option<&Value>, with_token: bool) -> GeminiCreds {
-    load_gemini_creds_with(home, settings, with_token, lookup_gemini_keyring_user)
+    load_until(home, settings, with_token, Instant::now() + TIMEOUT)
+}
+
+pub(super) fn load_until(
+    home: &Path,
+    settings: Option<&Value>,
+    with_token: bool,
+    deadline: Instant,
+) -> GeminiCreds {
+    load_gemini_creds_with(home, settings, with_token, |user, keep| {
+        lookup_gemini_keyring_user(user, keep, deadline)
+    })
+}
+
+// The same Google email can have different personal and managed quotas.
+// Use one identity for renewal, cached plans, placeholders and live limits.
+pub(super) fn oauth_key(creds: &GeminiCreds) -> Option<String> {
+    let GeminiCreds::OAuth {
+        email: Some(email),
+        auth_method,
+        account_track,
+        ..
+    } = creds
+    else {
+        return None;
+    };
+    AccountIdentity::email(email)?;
+    AccountIdentity::fingerprint(
+        "agy",
+        &(
+            email.trim().to_ascii_lowercase(),
+            auth_method,
+            account_track,
+        ),
+    )
+    .ok()
 }
 
 pub fn gemini_account(creds: &GeminiCreds, last_snap: Option<&Value>) -> Value {
@@ -312,24 +356,22 @@ pub fn gemini_account(creds: &GeminiCreds, last_snap: Option<&Value>) -> Value {
         GeminiCreds::OAuth {
             email, auth_method, ..
         } => {
-            let plan = email
-                .as_deref()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .and_then(|em| {
-                    let want_key = format!("email:{}", em.to_ascii_lowercase());
-                    last_snap
-                        .filter(|p| {
-                            account_identity_key(&p["gemini"]["account"]).as_deref()
-                                == Some(want_key.as_str())
-                        })
-                        .and_then(|p| p["gemini"]["account"]["plan"].as_str())
-                        .map(|s| sanitize_text(s, 64))
-                        .filter(|s| !s.is_empty())
-                });
+            let account_id = oauth_key(creds);
+            let plan = account_id.as_ref().and_then(|id| {
+                let want_key = format!("id:{id}");
+                last_snap
+                    .filter(|p| {
+                        account_identity_key(&p["gemini"]["account"]).as_deref()
+                            == Some(want_key.as_str())
+                    })
+                    .and_then(|p| p["gemini"]["account"]["plan"].as_str())
+                    .map(|s| sanitize_text(s, 64))
+                    .filter(|s| !s.is_empty())
+            });
             json!({
                 "logged_in": true,
                 "email": email,
+                "account_id": account_id,
                 "plan": plan,
                 "auth_method": auth_method,
                 "observation": ObservationState::Verified,
@@ -401,7 +443,7 @@ mod tests {
 
     #[test]
     fn gemini_account_distinguishes_signed_out_vs_unavailable_and_isolates_plan() {
-        let prev = json!({
+        let mut prev = json!({
             "gemini": {
                 "account": { "logged_in": true, "email": "alice@example.com", "plan": "ultra", "auth_method": "google" }
             }
@@ -426,6 +468,7 @@ mod tests {
             auth_method: "google".into(),
             account_track: None,
             expiry: None,
+            can_refresh: false,
             access_token: None,
         };
         let bob_acct = gemini_account(&bob, Some(&prev));
@@ -440,8 +483,11 @@ mod tests {
             auth_method: "google".into(),
             account_track: None,
             expiry: None,
+            can_refresh: false,
             access_token: None,
         };
+        assert!(gemini_account(&alice, Some(&prev))["plan"].is_null());
+        prev["gemini"]["account"]["account_id"] = json!(oauth_key(&alice));
         let alice_acct = gemini_account(&alice, Some(&prev));
         assert_eq!(alice_acct["plan"], "ultra");
     }

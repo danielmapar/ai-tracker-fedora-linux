@@ -2,6 +2,7 @@
 
 mod credentials;
 mod quota;
+mod refresh;
 mod windows;
 
 use crate::system::is_offline;
