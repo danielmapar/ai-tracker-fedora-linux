@@ -10,6 +10,8 @@
     "tokens": {
       "source": "local transcripts on this computer",
       "today_output": 940000,
+      "today_cache_read": 181057900,
+      "today_cache_write": 0,
       "today_total": 182000000,
       "today_uncached_input": 2100
     },
@@ -58,6 +60,8 @@
     "tokens": {
       "source": "local transcripts on this computer",
       "today_output": 310000,
+      "today_cache_read": 43090000,
+      "today_cache_write": 0,
       "today_total": 45200000,
       "today_uncached_input": 1800000
     },

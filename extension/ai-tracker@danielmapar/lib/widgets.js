@@ -80,7 +80,9 @@ export const AuRing = GObject.registerClass({
     }
 
     set pace(p) {
-        if (this._pace === p)
+        // Page selection refreshes the clock. Skip expensive Cairo repaints
+        // until the marker has moved at least a fraction of a physical pixel.
+        if (this._pace === p || (this._pace !== null && p !== null && Math.abs(this._pace - p) < 1 / 4096))
             return;
         this._pace = p;
         this.queue_repaint();

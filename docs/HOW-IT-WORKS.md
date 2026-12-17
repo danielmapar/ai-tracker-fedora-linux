@@ -17,7 +17,11 @@ The GNOME extension owns the menu. The Rust collector runs on demand, prints sna
 
 The Codex client checks the account first, sends the two independent requests together and checks the account again after each response. It discards a result if the account changed or cannot be verified. The collector fingerprints the current user and workspace together and rejects quota responses for another workspace. It skips ChatGPT subscription requests for API key, Amazon Bedrock and Google Cloud logins. The child process exits after collection.
 
-Claude and Gemini counts describe this machine, including work done under other accounts today. Their local day starts at midnight. The scanner checks file metadata, reuses verified prefixes and reads new records in bounded batches. For Gemini it probes the known log path directly, skipping generated artifacts and duplicate full transcripts. A change in AGY's directory layout would need a corresponding scanner update.
+Codex totals use the provider's dated records for the last seven local calendar dates, including today. A missing report shows **No report** and an explicit zero shows **0**. The average appears only for a complete week. The tracker keeps lifetime totals when daily records are missing and never fills gaps with this computer's logs.
+
+Claude and Gemini counts describe this machine, including work done under other accounts today. Their local day starts at midnight. The total includes uncached input, output, cache writes and cache reads. **From cache** measures reads as a share of the total. The scanner checks file metadata, reuses verified prefixes and reads new records in bounded batches. For Gemini it probes the known log path directly, skipping generated artifacts and duplicate full transcripts. A change in AGY's directory layout would need a corresponding scanner update.
+
+Claude's account and organization determine which saved quotas can appear. A model such as Fable can reach its own limit while the overall weekly quota still has room. Each Gemini gauge shows the reset time of the bucket that supplied its percentage. An absent credit balance stays hidden.
 
 ## Streaming and performance
 
@@ -60,4 +64,4 @@ The visual walkthrough checks the exact screenshot set in `verify/out/`. Widget 
 These checks use your current logins and local files. They are separate from the sandboxed suite. Build the release collector first.
 
 - Run `python3 -I verify/bench-local.py` to measure 30 warm offline runs using a temporary cache. Add `--baseline /path/to/previous/agent-usage` to alternate with a trusted older build. The comparison checks transcript file counts and daily token totals without printing them. Pause active CLI work for a consistent comparison.
-- Run `python3 -I verify/live-cli.py` with all three CLIs signed in to check live account and usage formats. The check compares Claude identities, verifies Codex workspace tags and compares Gemini quota windows with `agy usage --json` within one percentage point. It respects the tracker settings for live limits. The separate AGY command itself always contacts Google.
+- Run `python3 -I verify/live-cli.py` with all three CLIs signed in to check live account and usage formats. It checks Claude's organization and plan, local token arithmetic and Codex's workspace, plan, credits and dated totals. It compares quota percentages and reset times with separate Codex and AGY CLI readings, allowing one percentage point of drift. Finally, it sends the same snapshot to the widget's view models in GJS through a private pipe to check the displayed fields. The tracker respects its live limit settings. The separate AGY command always contacts Google.

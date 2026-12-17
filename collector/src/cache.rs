@@ -295,6 +295,18 @@ pub enum AccountIdentity {
 }
 
 impl AccountIdentity {
+    /// Bind cached data to a provider, user and workspace without exposing raw routing IDs.
+    pub fn fingerprint(provider: &str, fields: &impl serde::Serialize) -> Result<String, ()> {
+        use std::fmt::Write;
+        let encoded = serde_json::to_vec(fields).map_err(|_| ())?;
+        let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
+        let mut id = format!("{provider}-");
+        for b in hash.as_ref() {
+            write!(&mut id, "{b:02x}").unwrap();
+        }
+        Ok(id)
+    }
+
     fn validate_ident(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty()

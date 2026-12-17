@@ -771,6 +771,7 @@ def _(sb):
 def _(sb):
     t = last(sb.collect()[0])["claude"]["tokens"]
     eq((t["today_uncached_input"], t["today_output"], t["today_total"]), (110, 220, 110 + 220 + 330 + 4400), "tokens")
+    eq((t["today_cache_write"], t["today_cache_read"]), (330, 4400), "cache writes and hits")
 
 
 @test("Codex stdio account, limits, credits and token totals")
@@ -781,6 +782,36 @@ def _(sb):
     eq(c["usage"]["credits"], "500", "credits")
     eq((c["tokens"]["today"], c["tokens"]["last_7_days"], c["tokens"]["lifetime"]),
        (1_000_000, sum(range(1, 8)) * 1_000_000, 1_840_000_000), "tokens")
+
+
+@test("Codex missing days survive streaming, caching and a subsequent reported zero")
+def _(sb):
+    from datetime import date, timedelta
+    today = date.today()
+    buckets = [{"startDate": (today - timedelta(days=i)).isoformat(), "tokens": i}
+               for i in range(1, 8)]
+    sb.set_codex({"dailyUsageBuckets": buckets})
+    t = last(sb.collect("--stream")[0])["codex"]["tokens"]
+    eq((t["today"], t["last_7_days"], t["reported_days"]), (None, 21, 6), "delayed reporting")
+    sb.set_codex({"fail": {"account/usage/read": "simulated outage"}})
+    t = last(sb.collect("--stream")[0])["codex"]["tokens"]["stale"]
+    eq((t["today"], t["reported_days"]), (None, 6), "no synthetic zero in stale data")
+    buckets.append({"startDate": today.isoformat(), "tokens": 0})
+    sb.set_codex({"dailyUsageBuckets": buckets})
+    t = last(sb.collect("--stream")[0])["codex"]["tokens"]
+    eq((t["today"], t["last_7_days"], t["reported_days"]), (0, 21, 7), "explicit zero")
+    for bad in ({}, {"dailyUsageBuckets": "invalid"}):
+        sb.set_codex({"raw_usage_result": bad})
+        t = last(sb.collect("--stream")[0])["codex"]["tokens"]
+        eq(t["error_code"], "invalid_response", "reject malformed daily data")
+        eq(t["stale"]["reported_days"], 7, "malformed data does not overwrite verified readings")
+    sb.set_codex({"raw_usage_result": {"summary": {"lifetimeTokens": 999}}})
+    t = last(sb.collect("--stream")[0])["codex"]["tokens"]
+    eq((t["today"], t["last_7_days"], t["lifetime"]), (None, None, 999), "lifetime-only data")
+    sb.set_codex({"dailyUsageBuckets": []})
+    t = last(sb.collect("--stream")[0])["codex"]["tokens"]
+    eq((t["today"], t["last_7_days"], t["reported_days"]), (None, None, 0), "no daily data")
+    eq(t["lifetime"], 1_840_000_000, "lifetime survives")
 
 
 @test("Codex token totals fail: the last good totals come back marked stale with typed error")

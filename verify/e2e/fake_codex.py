@@ -86,9 +86,11 @@ def answer(method, request_id):
             "credits": {"hasCredits": True, "unlimited": False, "balance": "500"},
             "rateLimitReachedType": None}}, None
     if method == "account/usage/read":
-        days = cfg.get("dailyUsageBuckets") or [
+        if "raw_usage_result" in cfg:
+            return cfg["raw_usage_result"], None
+        days = cfg.get("dailyUsageBuckets", [
             {"startDate": _today(-i), "tokens": 1_000_000 * (i + 1)} for i in range(9, -1, -1)
-        ]
+        ])
         lifetime = cfg.get("lifetimeTokens", 1_840_000_000)
         return {"dailyUsageBuckets": days, "summary": {"lifetimeTokens": lifetime}}, None
     return None, f"unknown method {method}"

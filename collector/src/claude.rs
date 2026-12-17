@@ -199,6 +199,19 @@ pub fn read_oauth_account(h: &Path) -> Option<Value> {
     None
 }
 
+// Older logins may lack an organization ID. Never silently downgrade a malformed
+// ID to an email-only cache key, or reuse an email's limits across organizations.
+fn claude_org_key(email: &Value, org: &Value) -> Result<Option<String>, ()> {
+    if org.is_null() {
+        return Ok(None);
+    }
+    let email = email.as_str().ok_or(())?.trim().to_ascii_lowercase();
+    let org = org.as_str().ok_or(())?.trim();
+    AccountIdentity::email(&email).ok_or(())?;
+    AccountIdentity::id(org).ok_or(())?;
+    AccountIdentity::fingerprint("claude", &(email, org)).map(Some)
+}
+
 /// Direct file detection for standard claude.ai logins (sub-millisecond).
 pub fn claude_account_direct(
     h: &Path,
@@ -244,8 +257,10 @@ pub fn claude_account_direct(
         .or_else(|| acct["organizationRateLimitTier"].as_str());
     let email_val = clean_opt_str(&acct["emailAddress"], 256);
     let org_val = sanitize_org_name(&acct["organizationName"], email_val.as_str(), 128);
+    let org_key = claude_org_key(&email_val, &acct["organizationUuid"]).ok()?;
     Some(json!({
         "logged_in": true,
+        "account_id": org_key,
         "email": email_val,
         "plan": crate::text::sanitize_plan_name(&claude_plan(plan, tier))
             .map(|p| json!(p))
@@ -294,14 +309,25 @@ pub(crate) fn parse_claude_account_cli_json(
         .and_then(|a| a["emailAddress"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let org_key = if logged_in && d["authMethod"] == "claude.ai" {
+        let Ok(key) = claude_org_key(&d["email"], &d["orgId"]) else {
+            return invalid();
+        };
+        key
+    } else {
+        None
+    };
     let same_oauth_acct = matches!(
         (cli_email, oauth_email),
         (Some(ce), Some(oe)) if ce.eq_ignore_ascii_case(oe)
-    );
+    ) && oauth_account.is_some_and(|a| {
+        claude_org_key(&a["emailAddress"], &a["organizationUuid"]).as_ref() == Ok(&org_key)
+    });
     let email_val = clean_opt_str(&d["email"], 256);
     let org_val = sanitize_org_name(&d["orgName"], email_val.as_str(), 128);
     json!({
         "logged_in": logged_in,
+        "account_id": org_key,
         "email": email_val,
         "plan": match d["subscriptionType"].as_str() {
             Some(sub) => {
@@ -378,6 +404,11 @@ pub fn claude_usage_for_account(
     if !active_email.eq_ignore_ascii_case(oauth_email) {
         return json!({ "error": "Active Claude account does not match local OAuth credentials" });
     }
+    let key =
+        oauth_account.and_then(|a| claude_org_key(&a["emailAddress"], &a["organizationUuid"]).ok());
+    if key.as_ref().map(|id| id.as_deref()) != Some(active_account["account_id"].as_str()) {
+        return json!({ "error": "Active Claude organization does not match local OAuth credentials" });
+    }
 
     let Some(creds) = creds else {
         return json!({ "error": "Not signed in to Claude Code" });
@@ -387,7 +418,7 @@ pub fn claude_usage_for_account(
     };
     let v = claude_usage_live(creds, token);
     let ok = v.get("windows").is_some();
-    let acct = AccountIdentity::email(active_email);
+    let acct = AccountIdentity::from_account_value(active_account);
     with_last_good("claude-usage-last.json", v, ok, acct.as_ref())
 }
 
@@ -606,6 +637,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_email_different_claude_organizations_never_share_limits() {
+        let oauth = json!({"emailAddress":"alice@example.com","organizationUuid":"private-org-a"});
+        let parse = |org: &str| {
+            parse_claude_account_cli_json(&json!({
+            "loggedIn": true, "authMethod": "claude.ai", "email": "Alice@example.com", "orgId":org
+        }).to_string(), None, Some(&oauth))
+        };
+        let a = parse("private-org-a");
+        let b = parse("private-org-b");
+        assert_eq!(
+            a["account_id"],
+            claude_org_key(&oauth["emailAddress"], &oauth["organizationUuid"])
+                .unwrap()
+                .unwrap()
+        );
+        assert_ne!(a["account_id"], b["account_id"]);
+        assert!(!a.to_string().contains("private-org"));
+        assert_eq!(parse("bad id")["observation"], "unavailable");
+        let usage = claude_usage_for_account(None, Some(&oauth), &b, true);
+        assert!(usage["error"].as_str().unwrap().contains("organization"));
+        assert!(usage.get("stale").is_none());
     }
 
     #[test]

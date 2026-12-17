@@ -88,7 +88,12 @@ impl WinAgg {
             None => *slot = Some(WinAgg { pct, resets_at }),
             Some(w) => {
                 if pct > w.pct {
-                    w.pct = pct;
+                    // Keep the reset paired with the most constrained bucket.
+                    *w = WinAgg { pct, resets_at };
+                    return;
+                }
+                if pct < w.pct {
+                    return;
                 }
                 w.resets_at = match (w.resets_at, resets_at) {
                     (Some(a), Some(b)) => Some(a.min(b)),
@@ -108,6 +113,9 @@ fn gemini_bucket_used_pct(b: &Value, resets_at: Option<i64>) -> Option<f64> {
         // R12-11: Never round a strictly positive remaining fraction (e.g. 0.0004) up to 100.0%.
         if clamped > 0.0 && used >= 100.0 {
             used = 99.9;
+        } else if clamped < 1.0 && used == 0.0 {
+            // Preserve small but real usage for the widget's "<1%" indicator.
+            used = (1.0 - clamped) * 100.0;
         }
         return Some(used);
     }
@@ -500,7 +508,7 @@ mod tests {
             ["5-hour · Gemini Pro", "5-hour · Gemini Flash", "Weekly"]
         );
         assert_eq!(w2[0].pct, 45.0);
-        assert_eq!(w2[0].resets_at, parse_iso(t_2h));
+        assert_eq!(w2[0].resets_at, parse_iso(t_3h));
         assert_eq!(w2[1].pct, 10.0);
         assert_eq!(w2[2].pct, 20.0);
     }
@@ -621,5 +629,7 @@ mod tests {
             gemini_bucket_used_pct(&json!({ "remainingFraction": 0.0 }), Some(base + 3600)),
             Some(100.0)
         );
+        let tiny = gemini_bucket_used_pct(&json!({"remainingFraction": 0.9999}), None).unwrap();
+        assert!(tiny > 0.0 && tiny < 0.05);
     }
 }

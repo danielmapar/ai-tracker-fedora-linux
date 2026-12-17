@@ -634,6 +634,9 @@ function defineTests(ext) {
         await c.show('ultra');
         c.expectText(/Weekly · Fable/);
         c.expectText(/^32%$/m); c.expectText(/^0%$/m);
+        await c.show('scoped');
+        c.expectText(/Weekly at 99% · Fable at 100%/);
+        c.expectText(/^99%$/m); c.expectText(/^100%$/m);
     });
 
     test('Limits', 'six windows fit in the menu without widening it', async c => {
@@ -643,6 +646,17 @@ function defineTests(ext) {
         eq(c.model('claude').usage.windows.length, 6, 'windows');
         c.expectText(/Weekly · Cowork/);
         ok(c.menu().width <= w0 + 1, `menu widened from ${w0} to ${c.menu().width}`);
+    });
+
+    test('Limits', 'small active quotas and fractional credits retain precision', async c => {
+        await c.show(custom('small-quota', 'healthy', d => {
+            d.codex.usage.windows = [{label: 'Weekly', pct: 0.03, resets_at: Math.floor(Date.now() / 1000) + 7200}];
+            d.codex.usage.credits = '42.375';
+        }), 'codex');
+        c.expectText(/^<1%$/m);
+        c.expectText(/Weekly at <1%/);
+        c.expectText(/^42[.,]38$/m);
+        c.expectNoText(/Window not started/);
     });
 
     test('Limits', 'claude.ai refuses: the saved numbers stay, marked with their time', async c => {
@@ -676,6 +690,31 @@ function defineTests(ext) {
         await c.show('healthy', 'codex');
         c.expectText(/^24\.5M$/m); c.expectText(/^152\.0M$/m); c.expectText(/^1\.84B$/m);
         c.expectText(/whole account/);
+    });
+
+    test('Tokens', 'Codex distinguishes a delayed report from a zero and labels partial weeks', async c => {
+        await c.show(custom('codex-delayed-buckets', 'healthy', d => {
+            Object.assign(d.codex.tokens, {today: null, reported_days: 6});
+        }), 'codex');
+        c.expectText(/^No report$/m);
+        c.expectText(/^6 of 7 days$/m);
+        c.expectText(/^1\.84B$/m);
+        c.expectNoText(/× avg/);
+        await c.show(custom('codex-reported-zero', 'healthy', d => {
+            Object.assign(d.codex.tokens, {today: 0, reported_days: 7});
+        }), 'codex');
+        c.expectText(/^0$/m);
+        c.expectText(/^last 7 days$/m);
+        c.expectNoText(/^No report$/m);
+    });
+
+    test('Tokens', 'cache writes do not inflate the hit percentage', async c => {
+        await c.show(custom('claude-cache-split', 'healthy', d => {
+            d.claude.tokens = {today_total: 1000, today_output: 100, today_uncached_input: 200,
+                today_cache_read: 400, today_cache_write: 300};
+        }));
+        c.expectText(/^40\.0%$/m);
+        c.expectNoText(/^70\.0%$/m);
     });
 
     test('Tokens', 'Gemini: today\'s total, output and share from cache', async c => {
@@ -2029,8 +2068,8 @@ function defineTests(ext) {
             c.tab(k);
             await awaitPaint();
             const dt = (GLib.get_monotonic_time() - t0) / 1000;
-            ok(c.ind._content.opacity > 0, `visible-paint step ${step} (${k}) must start at nonzero opacity`);
-            eq(c.ind._content.translation_x, 0, `R3-13: step ${step} (${k}) uses opacity-only transition (0px horizontal shift)`);
+            eq(c.ind._content.opacity, 255, `visible-paint step ${step} (${k}) fresh tabs appear at full opacity`);
+            eq(c.ind._content.translation_x, 0, `R3-13: step ${step} (${k}) has no horizontal shift`);
             // R4-11: Checked tab pill updates synchronously on Frame 0 (0 ms CSS transition lag, matching active page).
             const activeTabBtn = c.ind._tabButtons[k];
             eq(activeTabBtn.checked, true, `R4-11: step ${step} (${k}) tab button checked immediately`);

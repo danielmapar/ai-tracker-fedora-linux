@@ -129,7 +129,7 @@ fn tokens_today_with_budget(
         }
     }
 
-    let [input, output, _, _] = total;
+    let [input, output, cache_write, cache_read] = total;
     let trace = format!(
         "{}: {} files walked ({} today), {} read ({} chunks, {} threads), {:.1} MB, cache {}{}{} | walk {:.1} ms, scan {:.1} ms, total {:.1} ms",
         spec.label,
@@ -151,6 +151,8 @@ fn tokens_today_with_budget(
             "today_total": sum_tok(total),
             "today_output": output,
             "today_uncached_input": input,
+            "today_cache_read": cache_read,
+            "today_cache_write": cache_write,
             "source": "local transcripts on this computer",
         }),
         trace,
@@ -242,6 +244,8 @@ mod tests {
         assert_eq!(r1.value["today_uncached_input"], 310);
         assert_eq!(r1.value["today_output"], 104);
         assert_eq!(r1.value["today_total"], 310 + 104 + 10 + 800);
+        assert_eq!(r1.value["today_cache_read"], 800);
+        assert_eq!(r1.value["today_cache_write"], 10);
         assert!(cache.join("gemini-tokens-v1.bin").exists());
 
         let mut f = OpenOptions::new()

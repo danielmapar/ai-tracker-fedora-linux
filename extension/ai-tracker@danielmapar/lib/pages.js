@@ -167,7 +167,7 @@ export function renderPage(host, tab, reason, built, show = true) {
     }
 }
 
-export function animatePageIn(host, reason, dir, built = []) {
+export function animatePageIn(host, reason, built = []) {
     const c = host._content;
     const open = host.menu.isOpen;
     const target = host._stale ? DIM : 255;
@@ -175,11 +175,9 @@ export function animatePageIn(host, reason, dir, built = []) {
     c.translation_x = 0;
     c.translation_y = 0;
     host._setRexOpacity(target, open && (reason === 'data' || reason === 'patch' || reason === 'error'));
-    if (open && reason === 'tab') {
-        c.opacity = Math.max(1, Math.round(target * 0.85));
-        c.translation_x = 0;
-        c.ease({opacity: target, duration: 160, mode: EASE_OUT});
-    } else if (open && (reason === 'data' || reason === 'error')) {
+    // Present cached tabs immediately. Fading the full page on every switch
+    // needlessly composites all of its gauges and text at HiDPI.
+    if (open && (reason === 'data' || reason === 'error')) {
         c.opacity = Math.min(c.opacity, DIM);
         c.translation_y = 6;
         c.ease({opacity: target, translation_y: 0, duration: 300, mode: EASE_OUT});

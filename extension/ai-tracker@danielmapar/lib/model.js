@@ -128,6 +128,8 @@ export function paceInfo(w, now) {
 export function displayPct(pct) {
     if (!Number.isFinite(pct) || pct <= 0)
         return 0;
+    if (pct < 1)
+        return '<1';
     if (pct >= 100)
         return 100;
     return Math.min(99, Math.round(pct));
@@ -201,8 +203,8 @@ export function usageModel(u, allowStale = true, accountId = null, unfinished = 
     if (omittedWindows > 0 && Number.isFinite(collectorMax) && collectorMax > (worstWindow?.pct ?? -1))
         worstWindow = {label: 'Additional limit', pct: Math.max(0, collectorMax), omitted: true};
     const extras = [];
-    if (u.extra_usage && typeof u.extra_usage === 'object') {
-        const pct = Number.isFinite(num(u.extra_usage.pct)) ? Math.max(0, num(u.extra_usage.pct)) : 0;
+    if (u.extra_usage && Number.isFinite(num(u.extra_usage.pct))) {
+        const pct = Math.max(0, num(u.extra_usage.pct));
         // R12-11: Cap unexhausted fractional extra-usage (e.g. 99.5%) at 99% while preserving >= 100% overages.
         const shown = pct >= 100 ? Math.round(pct) : displayPct(pct);
         extras.push({kind: 'bar', label: 'Extra usage', pct, value: `${shown}% of monthly`});
@@ -268,9 +270,16 @@ export function tokensModel(
         const total = num(t.today_total);
         if (!Number.isFinite(total))
             return null;
-        const out = num(t.today_output) || 0;
-        const fresh = num(t.today_uncached_input) || 0;
-        const cached = total > 0 ? Math.max(0, total - out - fresh) / total * 100 : NaN;
+        const out = num(t.today_output);
+        // Cache creation is billed input, not a cache hit. Older snapshots
+        // combine writes and reads and cannot establish the hit share.
+        const reads = num(t.today_cache_read);
+        const cached = total > 0 && reads >= 0 && reads <= total ? reads / total * 100 : NaN;
+        const share = !Number.isFinite(cached) ? '–'
+            : cached === 100 ? '100%'
+            : cached > 99.9 ? '>99.9%'
+            : cached > 0 && cached < 0.1 ? '<0.1%'
+            : `${cached.toFixed(1)}%`;
         return {
             title: 'Tokens today',
             aside: unfinished ? 'saved · incomplete' : 'this computer',
@@ -279,15 +288,19 @@ export function tokensModel(
             tiles: [
                 {value: fmtTokens(total), caption: 'total'},
                 {value: fmtTokens(out), caption: 'output'},
-                {value: Number.isFinite(cached) ? `${cached.toFixed(cached >= 99.95 ? 0 : 1)}%` : '–', caption: 'from cache'},
+                {value: share, caption: 'from cache'},
             ],
         };
     }
     const today = prevDay ? NaN : num(t.today);
     const week = num(t.last_7_days);
-    if (!Number.isFinite(today) && !Number.isFinite(week))
+    const lifetime = num(t.lifetime);
+    if (![today, week, lifetime].some(Number.isFinite))
         return null;
-    const avg = week > 0 ? week / 7 : NaN;
+    const days = num(t.reported_days);
+    const partial = Number.isInteger(days) && days >= 0 && days < 7;
+    const noReport = !prevDay && !Number.isFinite(today) && partial && !staleAt && !unfinished;
+    const avg = !partial && week > 0 ? week / 7 : NaN;
     const ratio = today > 0 && avg > 0 ? today / avg : NaN;
     return {
         title: 'Tokens',
@@ -295,9 +308,9 @@ export function tokensModel(
         staleAt: staleAt ?? (unfinished ? 'incomplete' : null),
         incomplete: unfinished,
         tiles: [
-            {value: fmtTokens(today), caption: Number.isFinite(ratio) ? `today · ${ratio.toFixed(1)}× avg` : 'today'},
-            {value: fmtTokens(week), caption: 'last 7 days'},
-            {value: fmtTokens(t.lifetime), caption: 'lifetime'},
+            {value: noReport ? 'No report' : fmtTokens(today), caption: Number.isFinite(ratio) ? `today · ${ratio.toFixed(1)}× avg` : 'today'},
+            {value: fmtTokens(week), caption: partial ? `${days} of 7 days` : 'last 7 days'},
+            {value: fmtTokens(lifetime), caption: 'lifetime'},
         ],
     };
 }
@@ -360,7 +373,18 @@ export function buildModel(key, d, pending = new Set(), unfinished = new Set(), 
     } else if (usage.worstWindow || usage.windows.length) {
         const top = usage.worstWindow ?? usage.windows.reduce((a, b) => (b.pct > a.pct ? b : a));
         const lv = pctLevel(top.pct);
-        if (lv !== 'ok') {
+        // A scoped cap can block one Claude model while the rest still work.
+        // Keep account-wide warnings (including any omitted limits) intact.
+        const general = key === 'claude' && top.label.startsWith('Weekly · ') && !usage.omittedWindows
+            ? usage.windows.filter(w => w.label === 'Weekly' || w.label === '5-hour')
+                .reduce((a, b) => !a || b.pct > a.pct ? b : a, null)
+            : null;
+        if (general && general.pct < 100 && top.pct >= 100) {
+            usageIssue = {
+                level: pctLevel(general.pct) === 'bad' ? 'bad' : 'warn',
+                text: `${general.label} at ${displayPct(general.pct)}% · ${top.label.slice('Weekly · '.length)} at 100%`,
+            };
+        } else if (lv !== 'ok') {
             usageIssue = {
                 level: lv,
                 text: top.omitted

@@ -157,6 +157,9 @@ ul["claude"]["usage"]["windows"] = [
     {"label": "Weekly", "pct": 32.0, "resets_at": now + 3*D + 4*H},
     {"label": "Weekly · Fable", "pct": 0.0, "resets_at": now + 3*D + 4*H}]
 (out / "ultra.json").write_text(json.dumps(ul))
+ul["claude"]["usage"]["windows"][0]["pct"] = 99
+ul["claude"]["usage"]["windows"][1]["pct"] = 100
+(out / "scoped.json").write_text(json.dumps(ul))
 
 # ---------- shared Rex terminal server dock ----------
 def with_rex(base_sc, rex_obj):

@@ -38,10 +38,12 @@ export function fmtTokens(n) {
 }
 
 export function fmtCount(n) {
+    if (n > 0 && n < 0.01)
+        return '<0.01';
     try {
-        return Math.round(n).toLocaleString();
+        return n.toLocaleString(undefined, {maximumFractionDigits: 2});
     } catch {
-        return `${Math.round(n)}`;
+        return String(Number(n.toFixed(2)));
     }
 }
 

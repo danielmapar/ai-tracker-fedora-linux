@@ -521,6 +521,26 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
     // Local Claude/Gemini machine transcripts remain independent when signed out.
     const localT = tokensModel('claude', {today_total: 10000, today_output: 500, today_uncached_input: 100}, false);
     check(localT !== null && localT.aside === 'this computer', 'signed-out Claude keeps machine-local transcript totals');
+    eq(localT.tiles[2].value, '–', 'old snapshots cannot distinguish cache reads and writes');
+    for (const key of ['claude', 'gemini']) {
+        const tokens = tokensModel(key, {today_total: 1000, today_output: 100,
+            today_uncached_input: 200, today_cache_read: 400, today_cache_write: 300});
+        eq(tokens.tiles[2].value, '40.0%', key + ' counts only cache hits');
+        const share = n => tokensModel(key, {today_total: 10000, today_cache_read: n}).tiles[2].value;
+        eq(share(1), '<0.1%', 'a small hit share is visible');
+        eq(share(9999), '>99.9%', 'partial hits never display as all cached');
+        eq(share(10000), '100%', 'all tokens were read from cache');
+    }
+    const partial = {today: null, last_7_days: 2100, reported_days: 6, lifetime: 8900};
+    const delayed = tokensModel('codex', partial);
+    eq(delayed.tiles[0].value, 'No report', 'absent today bucket is not zero');
+    eq(delayed.tiles[1].caption, '6 of 7 days', 'partial reporting is labeled');
+    eq(tokensModel('codex', {...partial, today: 0}).tiles[0].value, '0', 'explicit zero remains zero');
+    eq(tokensModel('codex', {...partial, today: 10}).tiles[0].caption, 'today', 'no average for partial week');
+    eq(tokensModel('codex', {...partial, last_7_days: null, reported_days: 0}).tiles[2].value, '8.9k',
+        'missing buckets do not hide lifetime');
+    eq(usageModel({windows: [], extra_usage: {pct: null}}).extras.length, 0, 'unknown monthly usage is not 0%');
+    eq(usageModel({windows: [], credits: '0.001'}).extras[0].value, '<0.01', 'tiny credit balance stays positive');
 }
 
 {
@@ -1000,6 +1020,19 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         'R12-11: extra_usage >=100% overage (105.4%) displays 105% of monthly');
 
     // R11-10: Fractional quotas 99.4%/99.5%/99.9%/100% display consistency & no "~<1m" projection.
+    eq(displayPct(0), 0, 'zero usage displays 0%');
+    eq(displayPct(0.3), '<1', 'small positive usage is visible');
+    eq(displayPct(1), 1, 'exactly 1% displays 1%');
+    const scoped = (weekly, other = {}) => buildModel('claude', {
+        account: {logged_in: true, email: 'a@example.com'},
+        usage: {windows: [{label: 'Weekly', pct: weekly}, {label: 'Weekly · Fable', pct: 100}], ...other},
+    });
+    eq(scoped(20).level, 'warn', 'model cap alone warns without a global critical alert');
+    eq(scoped(99).level, 'bad', 'heavy overall use retains the critical alert');
+    eq(scoped(99).summary, 'Weekly at 99% · Fable at 100%', 'distinguish overall and scoped limits');
+    eq(scoped(100).summary, 'Weekly limit reached', 'overall exhaustion still wins');
+    eq(scoped(20, {limit_reached: 'rate'}).level, 'bad', 'explicit global limit wins');
+    eq(scoped(20, {omitted_windows: 1}).level, 'bad', 'hidden windows may contain a global cap');
     eq(displayPct(99.4), 99, 'R11-10: 99.4% displays 99');
     eq(displayPct(99.5), 99, 'R11-10: 99.5% caps at 99 (never 100 while unexhausted)');
     eq(displayPct(99.9), 99, 'R11-10: 99.9% caps at 99 (never 100 while unexhausted)');

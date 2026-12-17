@@ -152,9 +152,8 @@ const AgentUsageIndicator = GObject.registerClass({
         if (key === this._tab || !TAB_BY_KEY[key])
             return;
         this._disarmGroup('account');
-        const dir = TABS.findIndex(t => t.key === key) > TABS.findIndex(t => t.key === this._tab) ? 1 : -1;
         this._tab = key;
-        this._render('tab', dir);
+        this._render('tab');
         syncRexTabPill(this);
         this._scheduleFitViewport();
     }
@@ -302,7 +301,7 @@ const AgentUsageIndicator = GObject.registerClass({
         failCollector(this, title, detail);
     }
 
-    _render(reason, dir = 0) {
+    _render(reason) {
         if (this._destroyed)
             return;
         for (const t of TABS) {
@@ -335,7 +334,7 @@ const AgentUsageIndicator = GObject.registerClass({
                 this._renderRex();
         }
         this._updateLive();
-        animatePageIn(this, reason, dir, built);
+        animatePageIn(this, reason, built);
         this._freshened = new Set();
         if (reason !== 'tab')
             this._syncAnimations();

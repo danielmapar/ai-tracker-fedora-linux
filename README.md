@@ -7,7 +7,8 @@ See plan limits, reset times and token usage for Claude Code, Codex and Gemini (
 </p>
 
 - Each limit ring shows usage, reset time and pace. When a window is filling quickly, the tracker estimates when it will run out.
-- Claude and Gemini show today's tokens on this computer. Codex shows today, the last seven days and lifetime totals.
+- Claude and Gemini show today's tokens on this computer. The cache percentage counts reads only.
+- Codex shows whole-account tokens for today, the last seven days and the account's lifetime. **No report** means Codex hasn't supplied today's figure. A partial week shows how many days Codex reported.
 - Open the menu for a fresh reading or click **Refresh**. Saved readings appear while new results stream in. There is no periodic polling.
 - Expand **Rex** for uptime, panes per tool, available session and Tailscale details, and server controls. AI Tracker stays usable without Rex.
 

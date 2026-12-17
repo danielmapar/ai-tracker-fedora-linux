@@ -101,7 +101,8 @@ fn window_label(mins: i64) -> String {
         10_080 => "Weekly".into(),
         m if m > 0 && m % 1440 == 0 => format!("{}-day", m / 1440),
         m if m > 0 && m % 60 == 0 => format!("{}-hour", m / 60),
-        m => format!("{m}-minute"),
+        m if m > 0 => format!("{m}-minute"),
+        _ => "Usage".into(),
     }
 }
 
@@ -114,6 +115,12 @@ pub(crate) fn codex_windows(rl: &Value) -> Vec<UsageWindow> {
             let mut ordered = Vec::with_capacity(m.len());
             if let Some(primary) = m.get("codex") {
                 ordered.push(primary);
+            } else if let Some(root) = rl.get("rateLimits").filter(|r| r.is_object()) {
+                // Some servers only list additional model pools in the map.
+                let id = root["limitId"].as_str().unwrap_or("codex");
+                if !m.contains_key(id) && !m.values().any(|r| r == root || r["limitId"] == id) {
+                    ordered.push(root);
+                }
             }
             for (k, v) in m {
                 if k != "codex" {
@@ -164,13 +171,21 @@ pub(crate) fn codex_windows(rl: &Value) -> Vec<UsageWindow> {
     out
 }
 
-/// Compute `(today_tokens, last_7_days_tokens)` by exact civil calendar date (`[today - 6 ..= today]`).
+#[derive(Debug, Default, PartialEq)]
+struct TokenWindow {
+    today: Option<u64>,
+    last_7_days: Option<u64>,
+    reported_days: usize,
+}
+
+/// A missing daily bucket means the provider has not reported a value.
+/// Only an explicit zero is evidence of zero usage.
 /// Duplicate-bucket policy: deduplicate by normalized `"YYYY-MM-DD"`, keeping the maximum token
 /// count per day so duplicate records never double-count.
-pub fn codex_token_window(buckets: &[Value], today_date: &str) -> (u64, u64) {
+fn codex_token_window(buckets: &[Value], today_date: &str) -> TokenWindow {
     let window_dates: HashSet<String> = calendar_last_n_days(today_date, 7).into_iter().collect();
     if window_dates.is_empty() {
-        return (0, 0);
+        return TokenWindow::default();
     }
     let mut by_day: HashMap<String, u64> = HashMap::with_capacity(7);
     for b in buckets {
@@ -196,9 +211,11 @@ pub fn codex_token_window(buckets: &[Value], today_date: &str) -> (u64, u64) {
             })
             .or_insert(tok);
     }
-    let today_tok = by_day.get(today_date).copied().unwrap_or(0);
-    let last7 = by_day.values().fold(0u64, |acc, &v| acc.saturating_add(v));
-    (today_tok, last7)
+    TokenWindow {
+        today: by_day.get(today_date).copied(),
+        last_7_days: by_day.values().copied().reduce(u64::saturating_add),
+        reported_days: by_day.len(),
+    }
 }
 
 pub fn codex_unreachable() -> Value {
@@ -303,14 +320,7 @@ fn codex_identity_id(response: &Value, email: Option<&str>) -> Result<Option<Str
     }
     let principal = user.as_deref().or(email).ok_or(())?;
     let fields = (workspace, user.is_some(), principal);
-    let encoded = serde_json::to_vec(&fields).map_err(|_| ())?;
-    let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
-    use std::fmt::Write;
-    let mut id = String::from("codex-");
-    for b in hash.as_ref() {
-        write!(&mut id, "{b:02x}").unwrap();
-    }
-    Ok(Some(id))
+    AccountIdentity::fingerprint("codex", &fields).map(Some)
 }
 
 /// Single validated parser for Codex `account/read` responses (R6-04, R7-03), driving BOTH
@@ -460,19 +470,28 @@ fn build_codex_part(
                 AccountState::Unavailable => codex_unreachable(),
                 AccountState::SignedIn(acct) => last_good_codex_tokens(
                     match r {
+                        Some(Ok(u))
+                            if (!u["dailyUsageBuckets"].is_null()
+                                && !u["dailyUsageBuckets"].is_array())
+                                || (u["dailyUsageBuckets"].is_null()
+                                    && !u["summary"]["lifetimeTokens"].is_u64()) =>
+                        {
+                            json!({"error": "Unreadable Codex usage response", "error_code": "invalid_response"})
+                        }
                         Some(Ok(u)) => {
                             let buckets = u["dailyUsageBuckets"]
                                 .as_array()
                                 .map(Vec::as_slice)
                                 .unwrap_or(&[]);
-                            let (today_tok, last7) = codex_token_window(buckets, date);
+                            let window = codex_token_window(buckets, date);
                             let lifetime = u["summary"]["lifetimeTokens"]
                                 .as_u64()
                                 .map(|n| json!(n))
                                 .unwrap_or(Value::Null);
                             json!({
-                                "today": today_tok,
-                                "last_7_days": last7,
+                                "today": window.today,
+                                "last_7_days": window.last_7_days,
+                                "reported_days": window.reported_days,
                                 "lifetime": lifetime,
                                 "collection_day": date,
                                 "day": midnight,
@@ -1206,9 +1225,46 @@ mod tests {
             json!({ "startDate": "2026-11-01", "tokens": 200 }),
             json!({ "startDate": "not-a-date", "tokens": 777 }),
         ];
-        let (today_tok, last7) = codex_token_window(&buckets, "2026-11-04");
-        assert_eq!(today_tok, 150);
-        assert_eq!(last7, 150 + 50 + 200);
+        let window = codex_token_window(&buckets, "2026-11-04");
+        assert_eq!(window.today, Some(150));
+        assert_eq!(window.last_7_days, Some(150 + 50 + 200));
+        assert_eq!(window.reported_days, 3);
+    }
+
+    #[test]
+    fn absent_days_are_distinct_from_reported_zero() {
+        let day = "2026-11-04";
+        let mut buckets = vec![json!({"startDate": "2026-11-03","tokens": 20})];
+        assert_eq!(codex_token_window(&[], day), TokenWindow::default());
+        assert_eq!(
+            codex_token_window(&buckets, day),
+            TokenWindow {
+                today: None,
+                last_7_days: Some(20),
+                reported_days: 1,
+            }
+        );
+        buckets.push(json!({"startDate":day,"tokens":0}));
+        assert_eq!(
+            codex_token_window(&buckets, day),
+            TokenWindow {
+                today: Some(0),
+                last_7_days: Some(20),
+                reported_days: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn codex_keeps_main_quota_when_only_additional_pools_are_indexed() {
+        let limits = json!({
+            "rateLimits":{"primary":{"usedPercent":83,"windowDurationMins":10080}},
+            "rateLimitsByLimitId":{"other":{"limitId":"other","primary":{"usedPercent":19}}}
+        });
+        let windows = codex_windows(&limits);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "Weekly");
+        assert_eq!(windows[1].label, "Usage · other");
     }
 
     #[test]
