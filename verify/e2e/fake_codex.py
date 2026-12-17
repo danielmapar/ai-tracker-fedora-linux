@@ -1,15 +1,10 @@
-"""A stand-in for the Codex app-server, for the collector's end-to-end tests.
-
-Serves the JSON-RPC calls the collector makes, either as the background service's control socket
-(`serve_socket`: WebSocket at ws://localhost/rpc over a unix socket) or over stdio
-(`python3 fake_codex.py app-server`, like the private `codex app-server` fallback).
-
+"""Local Codex JSON-RPC fixture over stdio.
 Behaviour comes from a JSON file named by $FAKE_CODEX_CONFIG (re-read on every call):
   {"fail": {"account/usage/read": "simulated outage"}, "slow": {"account/usage/read": 9},
    "account": {"email": "other@example.com", "planType": "pro", "type": "chatgpt"}}
 Every call is appended to $FAKE_CODEX_LOG. All data is made up.
 """
-import base64, datetime, hashlib, json, os, socket, struct, sys, threading, time
+import datetime, json, os, sys, threading, time
 
 
 _CFG_LOCK = threading.Lock()
@@ -19,7 +14,7 @@ def _today(offset_days=0):
     return (datetime.date.today() + datetime.timedelta(days=offset_days)).isoformat()
 
 
-def answer(method):
+def answer(method, request_id):
     now = int(time.time())
     cfg_path = os.environ.get("FAKE_CODEX_CONFIG", "")
     cfg = {}
@@ -35,6 +30,8 @@ def answer(method):
     except (KeyError, OSError):
         pass
     time.sleep(cfg.get("slow", {}).get(method, 0))
+    if method == cfg.get("disconnect_on_method") or request_id == cfg.get("disconnect_on_id"):
+        os._exit(1)
     if method in cfg.get("fail", {}):
         return None, cfg["fail"][method]
     if method == "initialize":
@@ -77,6 +74,8 @@ def answer(method):
             except (OSError, ValueError):
                 pass
     if method == "account/rateLimits/read":
+        if "raw_limits_result" in cfg:
+            return cfg["raw_limits_result"], None
         if "rateLimitsByLimitId" in cfg:
             return {"rateLimits": cfg.get("rateLimits", {}), "rateLimitsByLimitId": cfg["rateLimitsByLimitId"]}, None
         if "rateLimits" in cfg:
@@ -92,9 +91,6 @@ def answer(method):
         ]
         lifetime = cfg.get("lifetimeTokens", 1_840_000_000)
         return {"dailyUsageBuckets": days, "summary": {"lifetimeTokens": lifetime}}, None
-    if method == "remoteControl/status/read":
-        return {"status": cfg.get("relay", "connected"), "serverName": cfg.get("relayServerName", "my-laptop"),
-                "installationId": "fake-installation", "environmentId": "fake-environment"}, None
     return None, f"unknown method {method}"
 
 
@@ -109,95 +105,17 @@ def reply(msg):
                 f.write(f"{msg['id']}:{msg.get('method', '')}\n")
         except OSError:
             pass
-    result, err = answer(msg.get("method", ""))
+    result, err = answer(msg.get("method", ""), msg["id"])
     if err is not None:
         return {"id": msg["id"], "error": {"code": -32000, "message": err}}
     return {"id": msg["id"], "result": result}
 
 
-# ---------- WebSocket over a unix socket (server side, text frames only) ----------
-
-def _recv_exact(conn, n, buf):
-    while len(buf) < n:
-        chunk = conn.recv(65536)
-        if not chunk:
-            raise ConnectionError("closed")
-        buf += chunk
-    return buf[:n], buf[n:]
-
-
-def _ws_conn(conn):
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        chunk = conn.recv(4096)
-        if not chunk:
-            return
-        buf += chunk
-    head, buf = buf.split(b"\r\n\r\n", 1)
-    key = next((l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key:")), b"")
-    accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                 b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
-    while True:
-        hdr, buf = _recv_exact(conn, 2, buf)
-        op, ln = hdr[0] & 0x0F, hdr[1] & 0x7F
-        if ln == 126:
-            ext, buf = _recv_exact(conn, 2, buf); ln = struct.unpack(">H", ext)[0]
-        elif ln == 127:
-            ext, buf = _recv_exact(conn, 8, buf); ln = struct.unpack(">Q", ext)[0]
-        mask = b""
-        if hdr[1] & 0x80:
-            mask, buf = _recv_exact(conn, 4, buf)
-        payload, buf = _recv_exact(conn, ln, buf)
-        if mask:
-            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        if op == 8:  # close
-            return
-        if op != 1:
-            continue
-        out = reply(json.loads(payload))
-        if out is None:
-            continue
-        data = json.dumps(out).encode()
-        n = len(data)
-        head = bytes([0x81]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n) if n < 65536
-                                else bytes([127]) + struct.pack(">Q", n))
-        conn.sendall(head + data)
-
-
-def serve_socket(path):
-    """Serve the control socket at `path` in background threads; returns the listening socket."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if os.path.exists(path):
-        os.unlink(path)
-    srv = socket.socket(socket.AF_UNIX)
-    srv.bind(path)
-    srv.listen(16)
-
-    def loop():
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            def handle(c=conn):
-                try:
-                    _ws_conn(c)
-                except (OSError, ConnectionError, ValueError):
-                    pass
-                finally:
-                    c.close()
-            threading.Thread(target=handle, daemon=True).start()
-
-    threading.Thread(target=loop, daemon=True).start()
-    return srv
-
-
 if __name__ == "__main__":
-    # `codex app-server` over stdio (the collector's private fallback). Handles pipelined requests
+    # `codex app-server` over stdio (the collector's local transport). Handles pipelined requests
     # concurrently after `initialize`, matching a real async app-server so a slow request never
     # blocks faster concurrent replies.
-    if sys.argv[1:] == ["app-server"]:
+    if sys.argv[1:] == ["app-server", "--stdio"]:
         write_lock = threading.Lock()
         workers = []
 

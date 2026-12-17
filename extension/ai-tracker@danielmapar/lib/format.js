@@ -16,11 +16,6 @@ export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const num = v => (v === null || v === undefined || v === '' ? NaN : Number(v));
 
 const RAW_URL_BAD_RE = /[\s\x00-\x1f\x7f-\x9f\\\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
-const ENCODED_TRICK_RE = /%(?:2f|5c|00|0a|0d|40)/i;
-const ENCODED_DOT_RE = /%2e/i;
-const SAFE_QUERY_RE = /^[A-Za-z0-9._~?&=/%+-]*$/;
-const AUTHORITY_RE = /^https:\/\/([A-Za-z0-9.-]+(?::443)?)(?:[/?]|$)/i;
-
 // Text that comes from outside (API/RPC error messages, journal lines) is sanitized and clipped.
 export function clip(v, n = 240) {
     return sanitizeLabel(v, n);
@@ -106,89 +101,6 @@ export function parseCollectionDay(v) {
     return num(v);
 }
 
-// Shared strict HTTPS parser and canonicalizer: rejects userinfo, non-443 ports, fragments,
-// backslashes, control chars, whitespace, dot-segments, parser-normalization mismatches,
-// and provider-disallowed query parameters (R10-04).
-// Preserves raw percent-encoded path bytes verbatim so %26, %3D, %23 never decode.
-function parseStrictHttps(v, {host, maxLen = 512, allowQuery = false, queryCheck = null, pathCheck, stripBareSlash = false}) {
-    if (typeof v !== 'string' || !v || v.length > maxLen)
-        return null;
-    if (RAW_URL_BAD_RE.test(v) || ENCODED_TRICK_RE.test(v) || v.includes('#'))
-        return null;
-    const authMatch = AUTHORITY_RE.exec(v);
-    if (!authMatch)
-        return null;
-    const rawHost = authMatch[1].replace(/:443$/, '').toLowerCase();
-    if (rawHost !== host)
-        return null;
-    const rawRest = v.slice(`https://${authMatch[1]}`.length);
-    const qIdx = rawRest.indexOf('?');
-    const rawPath = qIdx === -1 ? rawRest : rawRest.slice(0, qIdx);
-    const rawQuery = qIdx === -1 ? null : rawRest.slice(qIdx + 1);
-    if (rawPath.includes('..') || rawPath.includes('//') || ENCODED_DOT_RE.test(rawPath))
-        return null;
-    if (!allowQuery && rawQuery !== null)
-        return null;
-    let u;
-    try {
-        u = GLib.Uri.parse(v, GLib.UriFlags.ENCODED_PATH | GLib.UriFlags.ENCODED_QUERY);
-    } catch {
-        return null;
-    }
-    if (u.get_scheme() !== 'https')
-        return null;
-    if (u.get_userinfo() !== null)
-        return null;
-    const port = u.get_port();
-    if (port !== -1 && port !== 443)
-        return null;
-    if ((u.get_host() ?? '').toLowerCase() !== host)
-        return null;
-    if (u.get_fragment() !== null)
-        return null;
-    const path = u.get_path() ?? '';
-    if (path !== rawPath || path.includes('..') || path.includes('//') || !pathCheck(path))
-        return null;
-    const query = u.get_query();
-    if (!allowQuery && query !== null)
-        return null;
-    if (query !== rawQuery)
-        return null;
-    if (query !== null && (!SAFE_QUERY_RE.test(query) || (queryCheck && !queryCheck(query))))
-        return null;
-    const canonPath = stripBareSlash && path === '/' && query === null ? '' : path;
-    return `https://${host}${canonPath}${query !== null ? `?${query}` : ''}`;
-}
-
-export function safeClaudeLink(v) {
-    return parseStrictHttps(v, {
-        host: 'claude.ai',
-        allowQuery: true,
-        queryCheck: q => /^environment=[A-Za-z0-9._-]+$/.test(q),
-        pathCheck: p => p === '/code' || /^\/code\/(?:[A-Za-z0-9._~/-]|%[0-9A-Fa-f]{2})*$/.test(p),
-    });
-}
-
-export function safeAntigravityLink(v) {
-    return parseStrictHttps(v, {
-        host: 'antigravity.google.com',
-        allowQuery: false,
-        stripBareSlash: true,
-        pathCheck: p => p === '' || p === '/' || /^\/(?:[A-Za-z0-9._~/-]|%[0-9A-Fa-f]{2})*$/.test(p),
-    });
-}
-
-// Separate canonical policies per trusted provider host.
-export function safeLink(v, expectedHost = null) {
-    if (expectedHost === 'claude.ai')
-        return safeClaudeLink(v);
-    if (expectedHost === 'antigravity.google.com')
-        return safeAntigravityLink(v);
-    if (expectedHost === null)
-        return safeClaudeLink(v) ?? safeAntigravityLink(v);
-    return null;
-}
-
 // Strict validator for Rex's Tailscale HTTPS address (`https://<host>.ts.net`).
 export function safeTailscaleUrl(v) {
     if (typeof v !== 'string' || !v || v.length > 256 || RAW_URL_BAD_RE.test(v))
@@ -201,18 +113,19 @@ export function safeTailscaleUrl(v) {
 
 // Strict canonical validator for Tailscale login URLs (`https://login.tailscale.com/a/...`).
 export function safeTailscaleLoginUrl(v) {
-    return parseStrictHttps(v, {
-        host: 'login.tailscale.com',
-        maxLen: 256,
-        allowQuery: false,
-        pathCheck: p => /^\/(?:a|c|f|u|login)\/[A-Za-z0-9._~-]+$/.test(p),
-    });
+    if (typeof v !== 'string' || v.length > 256 || RAW_URL_BAD_RE.test(v) || v.includes('..'))
+        return null;
+    const match = /^https:\/\/login\.tailscale\.com(?::443)?(\/(?:a|c|f|u|login)\/[A-Za-z0-9._~-]+)$/.exec(v);
+    return match ? 'https://login.tailscale.com' + match[1] : null;
 }
 
 export const titleCase = s => `${s ?? ''}`.replace(/_/g, ' ').replace(/(^|\s|-)\w/g, m => m.toUpperCase());
 
 const PLAN_NAMES = {
-    ultra: 'Ultra', max: 'Max', pro: 'Pro', prolite: 'Pro Lite', plus: 'Plus', team: 'Team', enterprise: 'Enterprise',
+    ultra: 'Ultra', max: 'Max', pro: 'Pro', prolite: 'Pro Lite', promax: 'Pro Max', plus: 'Plus', team: 'Team', enterprise: 'Enterprise',
+    selfservebusinessprolite: 'Business Pro Lite', selfservebusinessusagebased: 'Business Usage Based',
+    enterprisecbpautomation: 'Enterprise Automation', enterprisecbpusagebased: 'Enterprise Usage Based',
+    eduplus: 'Edu Plus', edupro: 'Edu Pro', sciplus: 'Sci Plus', hcconsumption: 'HC Consumption',
     standard: 'Standard', free: 'Free', business: 'Business', edu: 'Edu', go: 'Go',
 };
 
@@ -233,6 +146,7 @@ export function planName(plan) {
 
 const AUTH_LABELS = {
     'claude.ai': 'claude.ai login', chatgpt: 'ChatGPT login', google: 'Google login',
+    amazonbedrock: 'Amazon Bedrock', gcp: 'Google Cloud Vertex AI',
     enterprise: 'Enterprise SSO', adc: 'Google Cloud ADC', apikey: 'API key',
 };
 

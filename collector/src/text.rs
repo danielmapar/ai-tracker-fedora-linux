@@ -297,9 +297,14 @@ const SECRET_TOKEN_PREFIXES: &[&str] = &[
 ];
 
 fn is_secret_field_key(key: &str) -> bool {
-    let kl = key
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .to_ascii_lowercase();
+    let trimmed = key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    let lower;
+    let kl = if trimmed.bytes().any(|c| c.is_ascii_uppercase()) {
+        lower = trimmed.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        trimmed
+    };
     if kl.is_empty() {
         return false;
     }
@@ -307,8 +312,8 @@ fn is_secret_field_key(key: &str) -> bool {
     if stripped.is_empty() {
         return false;
     }
-    SECRET_FIELD_KEYS.contains(&kl.as_str())
-        || SECRET_FIELD_KEYS.contains(&stripped)
+    SECRET_FIELD_KEYS.contains(&kl)
+        || (kl != stripped && SECRET_FIELD_KEYS.contains(&stripped))
         || SECRET_FIELD_SUFFIXES.iter().any(|suf| kl.ends_with(suf))
 }
 
@@ -1886,6 +1891,11 @@ fn redact_http_headers(s: &str) -> String {
         ("x-api-key", "X-Api-Key"),
         ("x_api_key", "X-Api-Key"),
     ];
+    // Every supported header name contains an ASCII i. Skip per-line
+    // allocation for plain output while preserving CRLF normalization.
+    if !s.as_bytes().contains(&b':') || memchr::memchr2(b'i', b'I', s.as_bytes()).is_none() {
+        return s.strip_suffix('\r').unwrap_or(s).replace("\r\n", "\n");
+    }
     let lines: Vec<&str> = s
         .split('\n')
         .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
@@ -2102,9 +2112,42 @@ pub fn sanitize_plan_name(raw: &str) -> Option<String> {
     let scrubbed = sanitize_error(raw);
     let norm = scrubbed.trim().to_ascii_lowercase();
     match norm.as_str() {
-        "free" | "plus" | "pro" | "max" | "ultra" | "team" | "business" | "enterprise" | "edu"
-        | "education" | "go" | "standard" | "starter" | "hobby" | "personal" | "individual"
-        | "api" | "scale" | "trial" | "basic" | "premium" | "unlimited" => Some(norm),
+        "free"
+        | "plus"
+        | "pro"
+        | "max"
+        | "ultra"
+        | "team"
+        | "business"
+        | "enterprise"
+        | "edu"
+        | "education"
+        | "go"
+        | "standard"
+        | "starter"
+        | "hobby"
+        | "personal"
+        | "individual"
+        | "api"
+        | "scale"
+        | "trial"
+        | "basic"
+        | "premium"
+        | "unlimited"
+        | "prolite"
+        | "promax"
+        | "self_serve_business_prolite"
+        | "self_serve_business_usage_based"
+        | "ent26"
+        | "hc_consumption"
+        | "law"
+        | "finserv"
+        | "enterprise_cbp_automation"
+        | "enterprise_cbp_usage_based"
+        | "edu_plus"
+        | "edu_pro"
+        | "sci"
+        | "sci_plus" => Some(norm),
         _ => None,
     }
 }
@@ -2116,194 +2159,15 @@ pub fn sanitize_plan_name(raw: &str) -> Option<String> {
 /// 160 characters (R3-02, R4-01, R5-01, R6-01, R7-01, R7-02, R8-01).
 pub fn sanitize_error(raw: &str) -> String {
     let normalized = normalize_before_redaction(raw);
-    let pass1 = redact_quoted_json_secrets(&normalized);
+    let pass1 = if memchr::memchr2(b'"', b'\'', normalized.as_bytes()).is_some() {
+        redact_quoted_json_secrets(&normalized)
+    } else {
+        normalized
+    };
     let pass2 = redact_http_headers(&pass1);
     let pass3 = redact_unquoted_assignments(&pass2);
     let pass4 = redact_delimited_tokens(&pass3);
     sanitize_text(&pass4, 160)
-}
-
-/// Anchored Gemini (Antigravity CLI) daemon journal status line parser (R7-07).
-/// Matches ONLY genuine Gemini daemon status log formats (`[RemoteControl] Connected`,
-/// `✔ Connected · https://...`, `[RemoteControl] Reconnected after 5s`,
-/// `[RemoteControl] stream disconnected, Reconnecting`, `[RemoteControl] Remote control enabled`,
-/// `Error: ...`) and rejects metadata lines (`Instance name: Ready-Host`, `Hostname: Ready`,
-/// `Language server listening ...`) or prose containing status words.
-pub fn gemini_status_from_line(line: &str) -> Option<&'static str> {
-    let mut s = line.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // Strip up to 2 short leading bracket prefixes such as `[23:58:20]` / `[RemoteControl]`.
-    for _ in 0..2 {
-        if let Some(rest) = s.strip_prefix('[') {
-            if let Some(end) = rest.find(']') {
-                if end <= 32 {
-                    s = rest[end + 1..].trim_start();
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-    // Explicitly reject metadata / startup / language-server lines so e.g. `Instance name: Ready`
-    // NEVER matches connectivity state.
-    if s.starts_with("Instance name:")
-        || s.starts_with("Hostname:")
-        || s.starts_with("Language server listening")
-        || s.starts_with("Starting ")
-        || s.starts_with("Started ")
-        || s.starts_with("Listening on ")
-    {
-        return None;
-    }
-    let mut had_glyph = false;
-    if let Some(ch) = s.chars().next() {
-        if is_claude_status_glyph(ch) {
-            had_glyph = true;
-            s = s[ch.len_utf8()..].trim_start();
-        }
-    }
-    if let Some(rest) = s.strip_prefix("Status:") {
-        had_glyph = true;
-        s = rest.trim_start();
-    }
-    if let Some(rest) = s.strip_prefix("Reconnected") {
-        if rest.is_empty() || rest.starts_with(" after ") || has_status_boundary(rest) {
-            return Some("Connected");
-        }
-    }
-    if let Some(rest) = s.strip_prefix("Remote control enabled") {
-        if rest.is_empty()
-            || has_status_boundary(rest)
-            || rest.starts_with(|c: char| c.is_whitespace())
-        {
-            return Some("Connected");
-        }
-    }
-    if s.starts_with("stream disconnected, Reconnecting")
-        || s.starts_with("disconnected, Reconnecting")
-    {
-        return Some("Reconnecting");
-    }
-    if let Some(rest) = s.strip_prefix("stream disconnected") {
-        if rest.is_empty() || has_status_boundary(rest) {
-            return Some("Disconnected");
-        }
-    }
-    for label in [
-        "Connected",
-        "Ready",
-        "Reconnecting",
-        "Connecting",
-        "Disconnected",
-        "Error",
-    ] {
-        if let Some(rest) = s.strip_prefix(label) {
-            if has_status_boundary(rest)
-                || (had_glyph && rest.starts_with(|c: char| c.is_whitespace()))
-            {
-                return Some(label);
-            }
-        }
-    }
-    None
-}
-
-fn is_claude_status_glyph(c: char) -> bool {
-    matches!(
-        c,
-        '✔' | '✓'
-            | '✗'
-            | '✖'
-            | '✕'
-            | '⚠'
-            | '●'
-            | '○'
-            | '◐'
-            | '◌'
-            | '↻'
-            | '⟳'
-            | '•'
-            | '·'
-            | '→'
-    ) || ('\u{2800}'..='\u{28FF}').contains(&c)
-}
-
-fn has_status_boundary(rest: &str) -> bool {
-    if rest.is_empty() {
-        return true;
-    }
-    let t = rest.trim_start();
-    rest.starts_with("...")
-        || rest.starts_with('…')
-        || rest.starts_with(':')
-        || rest.starts_with('(')
-        || rest.starts_with('·')
-        || rest.starts_with('—')
-        || (rest.len() > t.len()
-            && (t.starts_with('·')
-                || t.starts_with('—')
-                || t.starts_with('(')
-                || t.starts_with("...")
-                || t.starts_with('…')))
-}
-
-/// Anchored Claude Remote Control journal status line parser (R5-05).
-/// Recognizes ONLY genuine Remote Control status/transition formats (`✔ Connected · ...`,
-/// `[HH:MM:SS] Reconnected after 6s`, `Reconnecting...`, `Disconnected`, `Error: ...`,
-/// `Status: ...`) so arbitrary session titles containing status words (e.g. `"Investigate Error
-/// handling"`, `"Fix Reconnecting loop"`, `"Disconnected client retry"`, `"Ready for release"`)
-/// are NEVER misclassified as connectivity state changes or dropped from the session list.
-pub fn claude_status_from_line(line: &str) -> Option<&'static str> {
-    let mut s = line.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // Strip optional leading bracket prefix such as `[23:58:20] ` or `[x] `.
-    if let Some(rest) = s.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            if end <= 32 {
-                s = rest[end + 1..].trim_start();
-            }
-        }
-    }
-    // Strip optional leading status glyph (e.g. `✔ `, `✗ `, spinner).
-    let mut had_glyph = false;
-    if let Some(ch) = s.chars().next() {
-        if is_claude_status_glyph(ch) {
-            had_glyph = true;
-            s = s[ch.len_utf8()..].trim_start();
-        }
-    }
-    // Strip optional leading `"Status: "` label.
-    if let Some(rest) = s.strip_prefix("Status:") {
-        had_glyph = true;
-        s = rest.trim_start();
-    }
-    // Anchored reconnect transition: `Reconnected after <duration>`
-    if let Some(rest) = s.strip_prefix("Reconnected after ") {
-        if rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-            return Some("Connected");
-        }
-    }
-    for label in [
-        "Connected",
-        "Ready",
-        "Reconnecting",
-        "Connecting",
-        "Disconnected",
-        "Error",
-    ] {
-        if let Some(rest) = s.strip_prefix(label) {
-            if has_status_boundary(rest)
-                || (had_glyph && rest.starts_with(|c: char| c.is_whitespace()))
-            {
-                return Some(label);
-            }
-        }
-    }
-    None
 }
 
 // ---------- time & civil calendar ----------
@@ -2453,29 +2317,6 @@ pub fn today() -> (String, i64) {
     }
     let n = now();
     (String::new(), n - n % 86_400)
-}
-
-/// `"14s"`, `"1m 5s"`, `"2h 3m"`, `"800ms"` -> whole seconds.
-pub fn parse_dur(s: &str) -> Option<i64> {
-    let (mut total, mut any) = (0.0, false);
-    for tok in s.split_whitespace() {
-        let tok = tok.trim_end_matches(['.', ',', ')']);
-        let split = tok
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(tok.len());
-        let (n, unit) = tok.split_at(split);
-        let Ok(n) = n.parse::<f64>() else { break };
-        let mul = match unit {
-            "ms" => 0.001,
-            "s" | "sec" => 1.0,
-            "m" | "min" => 60.0,
-            "h" => 3600.0,
-            _ => break,
-        };
-        total += n * mul;
-        any = true;
-    }
-    any.then(|| total.round() as i64)
 }
 
 #[cfg(test)]
@@ -3130,98 +2971,6 @@ mod tests {
                 }
                 prev_r20_ns = Some(ns);
             }
-        }
-    }
-
-    #[test]
-    fn gemini_status_from_line_anchors_formats_and_ignores_instance_names() {
-        assert_eq!(
-            gemini_status_from_line("✔ Connected · https://antigravity.google.com/remote/env_1"),
-            Some("Connected")
-        );
-        assert_eq!(
-            gemini_status_from_line("[RemoteControl] Connected"),
-            Some("Connected")
-        );
-        assert_eq!(
-            gemini_status_from_line("[RemoteControl] Reconnected after 5s"),
-            Some("Connected")
-        );
-        assert_eq!(
-            gemini_status_from_line("[RemoteControl] stream disconnected, Reconnecting"),
-            Some("Reconnecting")
-        );
-        assert_eq!(
-            gemini_status_from_line("[RemoteControl] Remote control enabled"),
-            Some("Connected")
-        );
-        for non_status in [
-            "[RemoteControl] Instance name: Ready-Workstation",
-            "[RemoteControl] Hostname: Connected-Box",
-            "Instance name: Error-Node",
-            "Language server listening on 127.0.0.1:41234",
-            "[RemoteControl] Starting Antigravity daemon",
-            "User note mentioning Ready inside prose",
-        ] {
-            assert_eq!(
-                gemini_status_from_line(non_status),
-                None,
-                "non-status line {non_status:?} must not match Gemini status"
-            );
-        }
-    }
-
-    #[test]
-    fn claude_status_from_line_anchors_status_formats_and_ignores_session_titles() {
-        // Real Remote Control status / transition lines
-        assert_eq!(
-            claude_status_from_line("✔ Connected · my-laptop · Ready"),
-            Some("Connected")
-        );
-        assert_eq!(
-            claude_status_from_line("Reconnecting..."),
-            Some("Reconnecting")
-        );
-        assert_eq!(
-            claude_status_from_line("[23:58:20] Reconnected after 9s"),
-            Some("Connected")
-        );
-        assert_eq!(
-            claude_status_from_line("Reconnected after 10s"),
-            Some("Connected")
-        );
-        assert_eq!(
-            claude_status_from_line("✗ Disconnected from relay"),
-            Some("Disconnected")
-        );
-        assert_eq!(
-            claude_status_from_line("Disconnected: lost link"),
-            Some("Disconnected")
-        );
-        assert_eq!(
-            claude_status_from_line("Error: connection reset"),
-            Some("Error")
-        );
-        assert_eq!(
-            claude_status_from_line("✗ Disconnected · host"),
-            Some("Disconnected")
-        );
-
-        // Prose session titles containing status words MUST NOT match (R5-05)
-        for title in [
-            "Investigate Error handling",
-            "Fix Reconnecting loop",
-            "Disconnected client retry",
-            "Ready for release",
-            "Connected sockets benchmark",
-            "Connecting to new API",
-            "Refactor auth flow",
-        ] {
-            assert_eq!(
-                claude_status_from_line(title),
-                None,
-                "session title {title:?} must not match connectivity status"
-            );
         }
     }
 

@@ -7,7 +7,7 @@ import St from 'gi://St';
 
 import {syncStatusMarks, updateFooter} from './chrome.js';
 import {COLLECTOR, COLLECTOR_TIMEOUT_S, startCollectorStream} from './collector.js';
-import {CODEX_STOP_STRAY_BIN, DIM, RECHECK_MS, TABS} from './constants.js';
+import {DIM, RECHECK_MS, TABS} from './constants.js';
 import {nowS, num, parseCollectionDay, tildify} from './format.js';
 import {accountIdentity, buildModel, isVerifiedPostSwitchAccount} from './model.js';
 import {schedulePrewarm} from './pages.js';
@@ -98,10 +98,7 @@ export function rebuildModels(host) {
     const snapshotDay = Number.isFinite(collDay) ? collDay
         : (Number.isFinite(collAt) ? collAt : (Number.isFinite(genTs) ? genTs : null));
     const midnight = host._localMidnight();
-    const hasStopStrayHelper = typeof host._hasStopStrayHelper === 'function'
-        ? host._hasStopStrayHelper()
-        : GLib.file_test(CODEX_STOP_STRAY_BIN, GLib.FileTest.IS_EXECUTABLE);
-    const opts = {snapshotDay, midnight, hasStopStrayHelper};
+    const opts = {snapshotDay, midnight};
     host._renderedDay = midnight;
     host._models = {};
     for (const t of TABS) {
@@ -126,7 +123,7 @@ export function checkDayRollover(host) {
 }
 
 // Purge account-scoped fields immediately when confirming Switch… (R3-03) while keeping
-// machine-local transcript totals (Claude/Gemini) and local worker rows intact.
+// machine-local transcript totals (Claude/Gemini) intact.
 function purgeProviderAccount(data, key, unavailMsg = null) {
     if (!data || typeof data !== 'object')
         return data;
@@ -371,9 +368,9 @@ export function acceptFrame(host, data, secs, pending = [], reason = null, runSe
     host._lastError = null;
     rebuildModels(host);
 
+    const rexPending = nextPending.has('rex.passive');
     const rexUnreadable = safeData.rex?.state === 'unreadable';
-    if (liveRun) {
-        host._providerFetchedMono = GLib.get_monotonic_time();
+    if (liveRun && !rexPending) {
         if (rexUnreadable) {
             if (host._rexSettling)
                 host._resolveRexSettling(runSeq, false);
@@ -383,11 +380,11 @@ export function acceptFrame(host, data, secs, pending = [], reason = null, runSe
                 host._actionMsg = null;
         } else {
             host._resolveRexSettling(runSeq, true);
-            if (!host._rexSettling && (firstFrame || host._freshened.has('rex.live')))
+            if (!host._rexSettling && (firstFrame || host._freshened.has('rex.passive') || host._freshened.has('rex.live')))
                 host._rexFetchedMono = GLib.get_monotonic_time();
         }
     }
-    if (!rexUnreadable)
+    if (!rexUnreadable && !rexPending)
         host._rexModel = rexModel(safeData.rex);
     host._stale = false;
     host._render(reason ?? (host._runFrames++ === 0 ? 'data' : 'patch'));
@@ -432,12 +429,8 @@ export function failCollector(host, title, detail) {
 
 export function runAction(host, a) {
     const steps = Array.isArray(a.steps) && a.steps.length ? a.steps : [a.argv];
-    const isRex = a.id.startsWith('rex-');
     host._actionBusy = a.id;
-    if (isRex)
-        host._rexErr = null;
-    else
-        host._actionErr = null;
+    host._rexErr = null;
     host._actionMsg = {text: a.busy ?? `${a.label}…`, level: 'busy'};
     host._render('patch');
 
@@ -448,22 +441,17 @@ export function runAction(host, a) {
                 return;
             host._actionBusy = null;
             const errObj = ok ? null : {id: a.id, text: err || 'The command failed.'};
-            if (isRex) {
-                host._rexErr = errObj;
-                host._rexSettling = {
-                    id: a.id, afterRun: host._runSeq, failed: !ok, unverified: Boolean(timedOut),
-                };
-            } else {
-                host._actionErr = errObj;
-            }
+            host._rexErr = errObj;
+            host._rexSettling = {
+                id: a.id, afterRun: host._runSeq, failed: !ok, unverified: Boolean(timedOut),
+            };
             host._actionMsg = ok
                 ? {text: `${a.done} · checking…`, level: 'ok'}
                 : timedOut
                     ? {text: `${a.label} timed out · unverified`, level: 'bad'}
                     : {text: `${a.label} failed`, level: 'bad'};
             host._render('patch');
-            if (ok || isRex || timedOut)
-                host._recheckLater(a.recheckMs ?? RECHECK_MS);
+            host._recheckLater(a.recheckMs ?? RECHECK_MS);
         },
     });
 }

@@ -1,38 +1,32 @@
-//! Codex account, quota windows, calendar 7-day tokens, streaming watchdog events, and relay holder.
+//! Codex account, quota windows and calendar 7-day totals.
 
 mod rpc;
 
 use crate::cache::{
-    cache_dir, load_day_cache, read_bytes_capped, save_day_cache, with_last_good,
-    with_last_good_in, AccountIdentity, MAX_ACCOUNT_IDENTITY_CHARS,
+    cache_dir, with_last_good, with_last_good_in, AccountIdentity, MAX_ACCOUNT_IDENTITY_CHARS,
 };
 use crate::part::{
     attach_capped_window_meta, cap_usage_windows, ObservationState, Part, UsageWindow,
 };
 use crate::system::{
-    calendar_last_n_days, format_ymd, home, is_offline, journal_incremental_lines, journal_msg,
-    journal_ts, parse_ymd, sanitize_text, trace, CODEX_UNIT, TIMEOUT,
+    calendar_last_n_days, format_ymd, home, is_offline, parse_ymd, sanitize_text, trace, TIMEOUT,
 };
-use crate::text::{decode_untrusted_bytes, is_forbidden_char, sanitize_error};
+use crate::text::{is_forbidden_char, sanitize_error};
 use rpc::{Rpc, RpcError};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc;
-use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 /// Results flow to `main()` as `(Part, Value)` as soon as each one is known.
 pub type Tx = mpsc::Sender<(Part, Value)>;
 
-const EVENTS_FILE: &str = "codex-events-v2.json";
-const EVENTS_KEPT: usize = 40;
-
 const ACCOUNT_READ: u64 = 1;
 const LIMITS_READ: u64 = 2;
 const USAGE_READ: u64 = 3;
-const RELAY_READ: u64 = 4;
 /// R13-07 / Neon R13-05: Unique post-RPC verification IDs (`5 + LIMITS_READ = 7`, `5 + USAGE_READ = 8`)
 /// so a delayed timed-out post-check response can NEVER collide with a subsequent post-check.
 const POST_ACCOUNT_READ_BASE: u64 = 5;
@@ -75,29 +69,6 @@ fn sanitize_credits_balance(v: &Value) -> Value {
     Value::Null
 }
 
-/// Strict allowlist for Codex relay `status` values (R12-04). Any unrecognized string collapses to
-/// `"unknown"` with `ObservationState::Unverified` so untrusted relay status can never leak secrets.
-fn allowlisted_relay_status(raw: &str) -> Option<&'static str> {
-    let clean = sanitize_text(raw, 32).to_ascii_lowercase();
-    match clean.as_str() {
-        "connected" => Some("connected"),
-        "connecting" => Some("connecting"),
-        "reconnecting" => Some("reconnecting"),
-        "disconnected" => Some("disconnected"),
-        "errored" => Some("errored"),
-        "error" => Some("error"),
-        "failed" => Some("failed"),
-        "stopped" => Some("stopped"),
-        "degraded" => Some("degraded"),
-        "offline" => Some("offline"),
-        "inactive" => Some("inactive"),
-        "idle" => Some("idle"),
-        "starting" => Some("starting"),
-        "service not running" => Some("service not running"),
-        _ => None,
-    }
-}
-
 /// Non-truncating validator for Codex account identifiers (`email`, `accountId`, R12-09, R15-05).
 /// - `Null` / absent -> `Ok(None)`
 /// - Valid non-empty string `<= 256` chars without control/BiDi/whitespace -> `Ok(Some(trimmed))`
@@ -122,218 +93,6 @@ fn parse_account_ident_field(v: &Value) -> Result<Option<String>, ()> {
         }
         _ => Err(()),
     }
-}
-
-/// Strict static allowlist for Codex relay holder descriptions (R2-04).
-/// Maps recognized Codex application names to canonical static labels and collapses ANY
-/// unrecognized or free-form text (including synthetic canaries) to `"another Codex app"`.
-pub fn allowlisted_holder(raw: &str) -> &'static str {
-    let clean = sanitize_text(raw, 64);
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        return "another Codex app";
-    }
-    let mut desktop = false;
-    let mut cli = false;
-    let mut ide = false;
-    let mut app = false;
-    for part in trimmed.split(" or ") {
-        match part.trim().to_ascii_lowercase().as_str() {
-            "codex desktop" => desktop = true,
-            "codex cli" => cli = true,
-            "codex ide" => ide = true,
-            "codex app" | "codex" => app = true,
-            _ => return "another Codex app",
-        }
-    }
-    match (desktop, cli, ide, app) {
-        (true, true, false, false) => "Codex Desktop or Codex CLI",
-        (true, false, false, false) => "Codex Desktop",
-        (false, true, false, false) => "Codex CLI",
-        (false, false, true, false) => "Codex IDE",
-        (false, false, false, true) => "Codex app",
-        _ => "another Codex app",
-    }
-}
-
-/// Which other Codex app on this computer holds the relay link, as the watchdog last found it.
-pub fn relay_held_by(runtime_dir: &Path, now_secs: i64) -> Option<String> {
-    let p = runtime_dir.join("codex-remote-control-watchdog.held");
-    let md = fs::symlink_metadata(&p)
-        .ok()
-        .filter(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 256)?;
-    let at = md
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
-    if now_secs - at > 180 {
-        return None;
-    }
-    let bytes = read_bytes_capped(&p, 256)?;
-    let text = decode_untrusted_bytes(&bytes);
-    let first = text.lines().next()?.trim();
-    if first.is_empty() {
-        return None;
-    }
-    Some(allowlisted_holder(first).to_string())
-}
-
-/// Classify a Codex watchdog journal line into a structured kind and an allowlisted display message.
-pub fn classify_watchdog_message(raw: &str) -> (&'static str, String) {
-    let clean = sanitize_text(raw, 200);
-    if clean.starts_with("restarting") {
-        return ("restart", "restarting background service".into());
-    }
-    if clean.contains("replacing it") {
-        return (
-            "replace",
-            "unmanaged app-server blocking service; replacing it".into(),
-        );
-    }
-    if clean.contains("starting it") {
-        return (
-            "start",
-            "background service not running; starting it".into(),
-        );
-    }
-    if clean == "background service is back" {
-        return ("recovered", "background service is back".into());
-    }
-    if clean == "connected again" {
-        return ("connected", "connected again".into());
-    }
-    if clean == "background service still not running" {
-        return ("still_down", "background service still not running".into());
-    }
-    if clean.contains("bootstrap failed") {
-        return ("failed", "bootstrap failed".into());
-    }
-    if clean.contains("start failed") {
-        return ("failed", "start failed".into());
-    }
-    if clean.contains("restart failed") {
-        return ("failed", "restart failed".into());
-    }
-    if let Some(after) = clean.strip_prefix("phone link held by ") {
-        let holder_raw = after.split(" on this computer").next().unwrap_or("");
-        let holder = allowlisted_holder(holder_raw);
-        return (
-            "held",
-            format!("phone link held by {holder} on this computer; not restarting"),
-        );
-    }
-    if let Some(miss_idx) = clean.find("(miss ") {
-        let status = clean
-            .strip_prefix("relay status=")
-            .and_then(|s| s.split_whitespace().next())
-            .filter(|s| {
-                matches!(
-                    *s,
-                    "connected" | "errored" | "disconnected" | "connecting" | "unknown"
-                )
-            })
-            .unwrap_or("unknown");
-        let miss_tail = &clean[miss_idx + 6..];
-        let n = miss_tail
-            .split_whitespace()
-            .next()
-            .and_then(|d| d.parse::<u8>().ok())
-            .filter(|&d| (1..=9).contains(&d))
-            .unwrap_or(1);
-        return ("miss", format!("relay status={status} (miss {n} of 3)"));
-    }
-    (
-        "diagnostic",
-        "watchdog check logged a diagnostic event".into(),
-    )
-}
-
-/// Re-classify and sanitize cached recent events on read so stale/tampered cache files can never
-/// surface raw or unallowlisted strings into NDJSON or snapshots (R2-04).
-fn sanitize_cached_recent(state: &Value) -> (VecDeque<Value>, bool) {
-    let mut dirty = false;
-    let mut recent = VecDeque::new();
-    for item in state["recent"].as_array().into_iter().flatten() {
-        let Some(at) = item["at"].as_i64() else {
-            dirty = true;
-            continue;
-        };
-        let raw_msg = item["msg"].as_str().unwrap_or("");
-        let (kind, safe_msg) = classify_watchdog_message(raw_msg);
-        if item["kind"].as_str() != Some(kind) || item["msg"].as_str() != Some(safe_msg.as_str()) {
-            dirty = true;
-        }
-        if recent.len() == EVENTS_KEPT {
-            recent.pop_front();
-            dirty = true;
-        }
-        recent.push_back(json!({ "at": at, "kind": kind, "msg": safe_msg }));
-    }
-    (recent, dirty)
-}
-
-/// Today's actions of the Codex watchdog, folded in O(1) memory via streaming journal cursor.
-pub fn codex_events(midnight: i64) -> Value {
-    let (cached, mut cursor, state) = load_day_cache(EVENTS_FILE, midnight);
-    let prev_cursor = cursor.clone();
-    let mut restarts = state["restarts"].as_u64().unwrap_or(0);
-    let mut misses = state["relay_misses"].as_u64().unwrap_or(0);
-    let (mut recent, mut rewrote_cache) = sanitize_cached_recent(&state);
-    let (prev_restarts, prev_misses, prev_len) = (restarts, misses, recent.len());
-    let mut added = false;
-
-    let Some(rescanned) =
-        journal_incremental_lines(CODEX_UNIT, midnight, &mut cursor, false, |ev| {
-            let Some(line) = ev else {
-                restarts = 0;
-                misses = 0;
-                recent.clear();
-                rewrote_cache = true;
-                return;
-            };
-            let Some((ident, msg)) = journal_msg(line) else {
-                return;
-            };
-            if ident != "codex-remote-control-watchdog" {
-                return;
-            }
-            let Some(at) = journal_ts(line) else { return };
-            if at < midnight {
-                return;
-            }
-            let (kind, safe_msg) = classify_watchdog_message(msg);
-            if kind == "miss" {
-                misses = misses.saturating_add(1);
-            }
-            if matches!(kind, "restart" | "start" | "replace") {
-                restarts = restarts.saturating_add(1);
-            }
-            if recent.len() == EVENTS_KEPT {
-                recent.pop_front();
-            }
-            recent.push_back(json!({ "at": at, "kind": kind, "msg": safe_msg }));
-            added = true;
-        })
-    else {
-        return Value::Null;
-    };
-    trace(format!(
-        "codex events: {} read",
-        if rescanned { "full-day" } else { "incremental" }
-    ));
-    let changed = added
-        || rewrote_cache
-        || restarts != prev_restarts
-        || misses != prev_misses
-        || recent.len() != prev_len;
-    let recent_vec: Vec<Value> = recent.into_iter().collect();
-    let v = json!({ "restarts": restarts, "relay_misses": misses, "recent": recent_vec });
-    if !cached || rescanned || cursor != prev_cursor || changed {
-        save_day_cache(EVENTS_FILE, midnight, &cursor, v.clone());
-    }
-    v
 }
 
 fn window_label(mins: i64) -> String {
@@ -519,12 +278,47 @@ fn last_good_codex_tokens(
     last_good_codex_tokens_in(dir.as_deref(), v, account, cur_date, cur_midnight)
 }
 
+/// Current Codex returns the workspace on the response, older versions on the account.
+/// Reject contradictory identifiers even when the email looks usable.
+fn codex_workspace(response: &Value) -> Result<Option<String>, ()> {
+    let legacy = parse_account_ident_field(&response["account"]["accountId"])?;
+    let routing = &response["workspaceRouting"];
+    if routing.is_null() {
+        return Ok(legacy);
+    }
+    let workspace = parse_account_ident_field(&routing["chatgptAccountId"])?.ok_or(())?;
+    if legacy.as_ref().is_some_and(|id| id != &workspace) {
+        return Err(());
+    }
+    Ok(Some(workspace))
+}
+
+/// A user can belong to several workspaces, and a workspace can have many users.
+/// Keep the raw routing fields out of the snapshot and cache.
+fn codex_identity_id(response: &Value, email: Option<&str>) -> Result<Option<String>, ()> {
+    let workspace = codex_workspace(response)?;
+    let user = parse_account_ident_field(&response["userId"])?;
+    if response["workspaceRouting"].is_null() && user.is_none() {
+        return Ok(workspace);
+    }
+    let principal = user.as_deref().or(email).ok_or(())?;
+    let fields = (workspace, user.is_some(), principal);
+    let encoded = serde_json::to_vec(&fields).map_err(|_| ())?;
+    let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
+    use std::fmt::Write;
+    let mut id = String::from("codex-");
+    for b in hash.as_ref() {
+        write!(&mut id, "{b:02x}").unwrap();
+    }
+    Ok(Some(id))
+}
+
 /// Single validated parser for Codex `account/read` responses (R6-04, R7-03), driving BOTH
 /// wire emission and account identity gating so the two can never diverge:
 /// - Missing `"account"` key or non-object/non-null type -> `Unavailable`.
 /// - `"account": null` -> verified `SignedOut`.
 /// - `"account": { ... }` -> requires a recognized auth `type` (`chatgpt`/`oauth` with non-empty
-///   `email` or `accountId`, OR `apiKey`/`apikey`); empty `{}` or missing required fields become
+///   email, user or account ID, or a recognized non-subscription login). Missing fields become
 ///   `Unavailable` (NEVER verified signed-in!).
 fn parse_codex_account_result(res: Option<&Result<Value, RpcError>>) -> (AccountState, Value) {
     let malformed = || {
@@ -563,7 +357,7 @@ fn parse_codex_account_result(res: Option<&Result<Value, RpcError>>) -> (Account
             let Ok(email_str) = parse_account_ident_field(&acc["email"]) else {
                 return malformed();
             };
-            let Ok(id_str) = parse_account_ident_field(&acc["accountId"]) else {
+            let Ok(id_str) = codex_identity_id(a, email_str.as_deref()) else {
                 return malformed();
             };
             let email = email_str.as_deref().map_or(Value::Null, |s| json!(s));
@@ -579,6 +373,7 @@ fn parse_codex_account_result(res: Option<&Result<Value, RpcError>>) -> (Account
                 Some(t) if t.eq_ignore_ascii_case("chatgpt") || t.eq_ignore_ascii_case("oauth") => {
                     email_str.is_some() || id_str.is_some()
                 }
+                Some("amazonBedrock" | "gcp") => true,
                 Some(t)
                     if t.eq_ignore_ascii_case("apikey") || t.eq_ignore_ascii_case("api_key") =>
                 {
@@ -695,31 +490,6 @@ fn build_codex_part(
                 ),
             },
         ),
-        RELAY_READ => (
-            Part::CodexRelay,
-            match r {
-                Some(Ok(s)) => {
-                    let (status, obs) =
-                        match s["status"].as_str().and_then(allowlisted_relay_status) {
-                            Some(st) => (st, ObservationState::Verified),
-                            None => ("unknown", ObservationState::Unverified),
-                        };
-                    // R12-04: Run full credential redaction (`sanitize_error`) on relay `serverName`
-                    // BEFORE clipping to 64 chars so secrets in metadata never leak.
-                    let name = s["serverName"].as_str().and_then(|n| {
-                        let cleaned: String = sanitize_error(n).chars().take(64).collect();
-                        let cleaned = cleaned.trim_end().to_string();
-                        (!cleaned.is_empty()).then_some(cleaned)
-                    });
-                    json!({
-                        "status": status,
-                        "name": name,
-                        "observation": obs,
-                    })
-                }
-                _ => json!({ "status": "unknown", "observation": ObservationState::Unavailable }),
-            },
-        ),
         _ => return None,
     };
     Some(part)
@@ -790,7 +560,7 @@ fn emit_verified_account_part(
     codex_emit(tx, id, Some(res), date, midnight, collected_at, pre_state);
 }
 
-/// Codex account, limits, token totals and relay status under one absolute deadline.
+/// Codex account, limits, and token totals under one absolute deadline.
 ///
 /// Security invariant (R12-06): Establish authoritative `pre_state` via `account/read` BEFORE
 /// issuing account-scoped `rateLimits`/`usage` RPCs, and re-verify `post_state` via `account/read`
@@ -798,27 +568,11 @@ fn emit_verified_account_part(
 /// mismatched payload cleanly without emitting or caching cross-account data.
 pub fn codex_api(date: &str, midnight: i64, collected_at: i64, tx: &Tx) {
     let deadline = Instant::now() + TIMEOUT;
-    let (mut rpc, via_daemon) = if is_offline() {
-        (None, true)
+    let mut rpc = if is_offline() {
+        None
     } else {
-        match Rpc::daemon(deadline) {
-            Ok(r) => (Some(r), true),
-            Err(_) => (Rpc::private(deadline).ok(), false),
-        }
+        Rpc::private(deadline).ok()
     };
-    if !via_daemon {
-        // R3-04 & R8-05: Distinguish affirmatively absent control socket (`ErrorKind::NotFound`)
-        // from an existing socket or unreadable control directory (`PermissionDenied`, etc.) so
-        // an unreachable/unreadable daemon NEVER emits verified `"service not running"`.
-        let sock_path = home().join(".codex/app-server-control/app-server-control.sock");
-        let relay_val = match fs::symlink_metadata(&sock_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                json!({ "status": "service not running", "observation": ObservationState::Verified })
-            }
-            _ => json!({ "status": "unknown", "observation": ObservationState::Unavailable }),
-        };
-        let _ = tx.send((Part::CodexRelay, relay_val));
-    }
     let all = [ACCOUNT_READ, LIMITS_READ, USAGE_READ];
     let fail_all = || {
         for id in all {
@@ -832,29 +586,10 @@ pub fn codex_api(date: &str, midnight: i64, collected_at: i64, tx: &Tx) {
                 &AccountState::Unavailable,
             );
         }
-        if via_daemon {
-            codex_emit(
-                tx,
-                RELAY_READ,
-                None,
-                date,
-                midnight,
-                collected_at,
-                &AccountState::Unavailable,
-            );
-        }
     };
     let Some(r) = rpc.as_mut() else {
         return fail_all();
     };
-    trace(format!(
-        "codex rpc: connected ({})",
-        if via_daemon {
-            "daemon"
-        } else {
-            "private app-server"
-        }
-    ));
     if r.init(deadline).is_err() {
         return fail_all();
     }
@@ -869,6 +604,10 @@ pub fn codex_api(date: &str, midnight: i64, collected_at: i64, tx: &Tx) {
     // Step 1: Establish authoritative pre-collection account identity BEFORE any account-scoped RPC.
     let pre_acct_res = r.call(ACCOUNT_READ, "account/read", account_params(), deadline);
     let pre_state = account_identity(Some(&pre_acct_res));
+    let workspace = pre_acct_res
+        .as_ref()
+        .ok()
+        .and_then(|a| codex_workspace(a).ok().flatten());
     codex_emit(
         tx,
         ACCOUNT_READ,
@@ -879,25 +618,13 @@ pub fn codex_api(date: &str, midnight: i64, collected_at: i64, tx: &Tx) {
         &pre_state,
     );
 
-    if via_daemon {
-        let relay_res = r.call(
-            RELAY_READ,
-            "remoteControl/status/read",
-            Value::Null,
-            deadline,
-        );
-        codex_emit(
-            tx,
-            RELAY_READ,
-            Some(relay_res),
-            date,
-            midnight,
-            collected_at,
-            &pre_state,
-        );
+    // External credentials have no ChatGPT subscription data.
+    if matches!(pre_state, AccountState::SignedIn(None)) {
+        let _ = tx.send((Part::CodexUsage, json!({"windows":[]})));
+        let _ = tx.send((Part::CodexTokens, Value::Null));
+        return;
     }
-
-    // Signed-out or unavailable accounts do not need account-scoped RPCs (emit cleanly immediately).
+    // Signed-out or unavailable accounts do not need account-scoped RPCs.
     if !matches!(pre_state, AccountState::SignedIn(_)) {
         for (id, ..) in slow {
             codex_emit(tx, id, None, date, midnight, collected_at, &pre_state);
@@ -905,87 +632,103 @@ pub fn codex_api(date: &str, midnight: i64, collected_at: i64, tx: &Tx) {
         return;
     }
 
-    if via_daemon {
-        let pre_ref = &pre_state;
-        thread::scope(|s| {
-            let sides: Vec<_> = slow
-                .into_iter()
-                .map(|c| {
-                    s.spawn(move || {
-                        let opened = Rpc::daemon(deadline)
-                            .and_then(|mut side| side.init(deadline).map(|_| side));
-                        match opened {
-                            Ok(mut side) => {
-                                let res = side.call(c.0, c.1, c.2, deadline);
-                                let post_res = side.call(
-                                    POST_ACCOUNT_READ_BASE + c.0,
-                                    "account/read",
-                                    json!({ "refreshToken": false }),
-                                    deadline,
-                                );
-                                let post_state = account_identity(Some(&post_res));
-                                emit_verified_account_part(
-                                    tx,
-                                    c.0,
-                                    res,
-                                    pre_ref,
-                                    &post_state,
-                                    date,
-                                    midnight,
-                                    collected_at,
-                                );
-                                None
-                            }
-                            Err(_) => Some(c),
-                        }
-                    })
-                })
-                .collect();
-
-            for h in sides {
-                if let Ok(Some(c)) = h.join() {
-                    let res = r.call(c.0, c.1, c.2, deadline);
-                    let post_res = r.call(
-                        POST_ACCOUNT_READ_BASE + c.0,
-                        "account/read",
-                        account_params(),
-                        deadline,
-                    );
-                    let post_state = account_identity(Some(&post_res));
-                    emit_verified_account_part(
-                        tx,
-                        c.0,
-                        res,
-                        pre_ref,
-                        &post_state,
-                        date,
-                        midnight,
-                        collected_at,
-                    );
-                }
+    // Pipeline independent requests over one CLI process. A result is not
+    // publishable until its own later account read has confirmed the identity.
+    let mut waiting = HashMap::new();
+    for (id, method, params) in slow {
+        let request = json!({"id":id, "method":method, "params":params});
+        match r.send(&request, deadline) {
+            Ok(()) => {
+                waiting.insert(id, None);
             }
-        });
-    } else {
-        for (id, method, params) in slow {
-            let res = r.call(id, method, params, deadline);
-            let post_res = r.call(
-                POST_ACCOUNT_READ_BASE + id,
-                "account/read",
-                account_params(),
-                deadline,
-            );
-            let post_state = account_identity(Some(&post_res));
-            emit_verified_account_part(
+            Err(err) => codex_emit(
                 tx,
                 id,
-                res,
-                &pre_state,
-                &post_state,
+                Some(Err(err)),
                 date,
                 midnight,
                 collected_at,
-            );
+                &pre_state,
+            ),
         }
+    }
+    let mut transport_failure = RpcError::Unavailable;
+    while !waiting.is_empty() {
+        let (id, reply) = match r.response(deadline) {
+            Ok(response) => response,
+            Err(err) => {
+                transport_failure = err;
+                break;
+            }
+        };
+        if let Some(slot) = waiting.get_mut(&id) {
+            if slot.is_some() {
+                continue;
+            }
+            *slot = Some(reply);
+            let verify = json!({"id":POST_ACCOUNT_READ_BASE+id, "method":"account/read", "params":account_params()});
+            if let Err(err) = r.send(&verify, deadline) {
+                transport_failure = err;
+                break;
+            }
+        } else if let Some(original) = id.checked_sub(POST_ACCOUNT_READ_BASE) {
+            // Ignore duplicate, unsolicited and premature verification replies.
+            if let Some(result) = waiting.get_mut(&original).and_then(Option::take) {
+                waiting.remove(&original);
+                if original == LIMITS_READ {
+                    if let (Some(expected), Ok(limits)) = (&workspace, &result) {
+                        let reported = parse_account_ident_field(&limits["accountId"]);
+                        match reported {
+                            Ok(None) => {}
+                            Ok(Some(id)) if id == *expected => {}
+                            Ok(Some(_)) => {
+                                let _ = tx.send((Part::CodexUsage, codex_account_changed()));
+                                continue;
+                            }
+                            Err(()) => {
+                                let _ = tx.send((
+                                    Part::CodexUsage,
+                                    codex_account_verification_unavailable(),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                emit_verified_account_part(
+                    tx,
+                    original,
+                    result,
+                    &pre_state,
+                    &account_identity(Some(&reply)),
+                    date,
+                    midnight,
+                    collected_at,
+                );
+            }
+        }
+    }
+    for (id, response) in waiting {
+        // Only unanswered requests may fall back to the verified account's
+        // saved reading. Discard replies missing their identity check.
+        if response.is_none() {
+            codex_emit(
+                tx,
+                id,
+                Some(Err(transport_failure)),
+                date,
+                midnight,
+                collected_at,
+                &pre_state,
+            );
+            continue;
+        }
+        let part = if id == LIMITS_READ {
+            Part::CodexUsage
+        } else {
+            Part::CodexTokens
+        };
+        let _ = tx.send((part, codex_account_verification_unavailable()));
     }
 }
 
@@ -995,46 +738,29 @@ mod tests {
     use crate::cache::unique_test_dir;
 
     #[test]
-    fn relay_holder_file_and_strict_allowlist() {
-        let dir = unique_test_dir("au-codex-relay");
-        let p = dir.join("codex-remote-control-watchdog.held");
-        fs::write(&p, "Codex Desktop\u{202E}\nignored second line\n").unwrap();
-        let mtime = fs::metadata(&p)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert_eq!(
-            relay_held_by(&dir, mtime + 30).as_deref(),
-            Some("Codex Desktop")
+    fn workspace_and_user_together_identify_a_codex_subscription() {
+        let account = |user: &str, workspace: &str| {
+            json!({
+                "account":{"type":"chatgpt","email":"same@example.com","planType":"promax"},
+                "workspaceRouting":{"chatgptAccountId":workspace}, "userId":user,
+            })
+        };
+        let a = account("user_a", "ws_a");
+        let (state, wire) = parse_codex_account_result(Some(&Ok(a.clone())));
+        assert_eq!(wire["plan"], "promax");
+        assert!(wire["account_id"].as_str().unwrap().starts_with("codex-"));
+        assert!(!wire.to_string().contains("user_a"));
+        assert_ne!(
+            state,
+            account_identity(Some(&Ok(account("user_a", "ws_b"))))
         );
-        assert_eq!(relay_held_by(&dir, mtime + 600), None);
-
-        // Canary / arbitrary free-form holder collapses strictly to generic allowlisted label
-        fs::write(&p, "CANARY_SECRET_HOLDER_999\n").unwrap();
-        let mtime2 = fs::metadata(&p)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let held = relay_held_by(&dir, mtime2 + 10).unwrap();
-        assert_eq!(held, "another Codex app");
-        assert!(!held.contains("CANARY"));
-
-        assert_eq!(allowlisted_holder("Codex CLI"), "Codex CLI");
-        assert_eq!(
-            allowlisted_holder("Codex Desktop or Codex CLI"),
-            "Codex Desktop or Codex CLI"
+        assert_ne!(
+            state,
+            account_identity(Some(&Ok(account("user_b", "ws_a"))))
         );
-        assert_eq!(
-            allowlisted_holder("Codex Desktop CANARY_LEAK"),
-            "another Codex app"
-        );
-        let _ = fs::remove_dir_all(&dir);
+        let mut bad = a;
+        bad["account"]["accountId"] = json!("ws_b");
+        assert_eq!(account_identity(Some(&Ok(bad))), AccountState::Unavailable);
     }
 
     #[test]
@@ -1216,71 +942,6 @@ mod tests {
             "R11-07 Account B sharing email MUST NOT inherit Account A cache: {fail_b}"
         );
         let _ = fs::remove_dir_all(&iso_dir);
-
-        // R8-05: Empty/missing relay status stays unverified, failed relay stays unavailable
-        let (_, rel_empty) = build_codex_part(
-            RELAY_READ,
-            Some(Ok(json!({ "status": "" }))),
-            "2026-11-04",
-            1_793_750_400,
-            1_793_754_000,
-            &AccountState::Unavailable,
-        )
-        .unwrap();
-        assert_eq!(rel_empty["status"], "unknown");
-        assert_eq!(rel_empty["observation"], "unverified");
-        let (_, rel_err) = build_codex_part(
-            RELAY_READ,
-            Some(Err(RpcError::Unavailable)),
-            "2026-11-04",
-            1_793_750_400,
-            1_793_754_000,
-            &AccountState::Unavailable,
-        )
-        .unwrap();
-        assert_eq!(rel_err["status"], "unknown");
-        assert_eq!(rel_err["observation"], "unavailable");
-
-        // R12-04: Relay `serverName` runs full credential redaction AND unknown/injected relay
-        // `status` collapses to `"unknown"` (`unverified`)!
-        let (_, rel_secret) = build_codex_part(
-            RELAY_READ,
-            Some(Ok(json!({
-                "status": "connected",
-                "serverName": "lab token=TEST_HOST"
-            }))),
-            "2026-11-04",
-            1_793_750_400,
-            1_793_754_000,
-            &AccountState::Unavailable,
-        )
-        .unwrap();
-        assert_eq!(rel_secret["status"], "connected");
-        assert_eq!(rel_secret["observation"], "verified");
-        let rname = rel_secret["name"].as_str().unwrap_or("");
-        assert!(
-            rname.contains("lab") && !rname.contains("TEST_HOST"),
-            "R12-04 relay serverName leaked secret: {rel_secret}"
-        );
-        let (_, rel_yaml) = build_codex_part(
-            RELAY_READ,
-            Some(Ok(json!({
-                "status": "connected token=LEAK_STATUS",
-                "serverName": "lab password: alpha, TEST_TAIL"
-            }))),
-            "2026-11-04",
-            1_793_750_400,
-            1_793_754_000,
-            &AccountState::Unavailable,
-        )
-        .unwrap();
-        assert_eq!(rel_yaml["status"], "unknown");
-        assert_eq!(rel_yaml["observation"], "unverified");
-        assert!(
-            !rel_yaml.to_string().contains("TEST_TAIL")
-                && !rel_yaml.to_string().contains("LEAK_STATUS"),
-            "R12-04 relay leaked secret: {rel_yaml}"
-        );
 
         // R12-09: Oversized (> 256-char) accountId MUST be rejected as Unavailable (never clipped!).
         let huge_id: Result<Value, RpcError> = Ok(json!({
@@ -1548,58 +1209,6 @@ mod tests {
         let (today_tok, last7) = codex_token_window(&buckets, "2026-11-04");
         assert_eq!(today_tok, 150);
         assert_eq!(last7, 150 + 50 + 200);
-    }
-
-    #[test]
-    fn watchdog_classifier_redacts_holder_and_reclassifies_cached_events() {
-        assert_eq!(
-            classify_watchdog_message("relay status=errored (miss 2 of 3)"),
-            ("miss", "relay status=errored (miss 2 of 3)".into())
-        );
-        assert_eq!(
-            classify_watchdog_message("restarting background service"),
-            ("restart", "restarting background service".into())
-        );
-        // Canary inside "phone link held by <CANARY> on this computer" MUST be collapsed!
-        let (hkind, hmsg) = classify_watchdog_message(
-            "phone link held by CANARY_HOLDER_TOKEN_42 on this computer; not restarting",
-        );
-        assert_eq!(hkind, "held");
-        assert_eq!(
-            hmsg,
-            "phone link held by another Codex app on this computer; not restarting"
-        );
-        assert!(!hmsg.contains("CANARY_HOLDER_TOKEN_42"));
-
-        // Recognized holder preserved
-        let (_, ok_msg) = classify_watchdog_message(
-            "phone link held by Codex Desktop on this computer; not restarting",
-        );
-        assert_eq!(
-            ok_msg,
-            "phone link held by Codex Desktop on this computer; not restarting"
-        );
-
-        let (kind, msg) = classify_watchdog_message(
-            "FATAL Bearer CANARY_TOK user@corp.internal https://bucket.s3/obj?X-Amz-Signature=SECRET",
-        );
-        assert_eq!(kind, "diagnostic");
-        assert!(!msg.contains("CANARY_TOK"));
-        assert!(!msg.contains("user@corp.internal"));
-        assert!(!msg.contains("SECRET"));
-
-        // Cached recent entries are re-classified on read so injected/legacy entries never leak
-        let poisoned = json!({
-            "recent": [
-                { "at": 1000, "kind": "held", "msg": "phone link held by CANARY_CACHED_1 on this computer; not restarting" },
-                { "at": 1001, "kind": "diagnostic", "msg": "Bearer CANARY_CACHED_2" }
-            ]
-        });
-        let (cleaned, dirty) = sanitize_cached_recent(&poisoned);
-        assert!(dirty);
-        let serialized = json!(cleaned.into_iter().collect::<Vec<_>>()).to_string();
-        assert!(!serialized.contains("CANARY_CACHED_1"), "{serialized}");
-        assert!(!serialized.contains("CANARY_CACHED_2"), "{serialized}");
     }
 
     #[test]

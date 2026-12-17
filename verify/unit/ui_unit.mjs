@@ -8,7 +8,7 @@ import {ActionRunner, resolveKillBin, resolveSetsidBin} from '../../extension/ai
 import {loadSnapshot, resolveSnapshotPath} from '../../extension/ai-tracker@danielmapar/lib/collector.js';
 import {
     clip, fmtDuration, fmtTokens, footerState, localMidnight, nowS, parseCollectionDay, planName, redactError,
-    safeAntigravityLink, safeClaudeLink, safeLink, safeTailscaleLoginUrl, safeTailscaleUrl, sanitizeLabel,
+    safeTailscaleLoginUrl, safeTailscaleUrl, sanitizeLabel,
 } from '../../extension/ai-tracker@danielmapar/lib/format.js';
 import {
     MAX_WINDOWS_PER_PROVIDER, accountIdentity, accountMatches, accountModel, apiKeyLimitsDetail, buildModel, displayPct,
@@ -19,10 +19,6 @@ import {
     decodeUntrustedBytes, redactText,
 } from '../../extension/ai-tracker@danielmapar/lib/redact.js';
 import {rexConfirmFor, rexModel} from '../../extension/ai-tracker@danielmapar/lib/rexModel.js';
-import {
-    claudeRestartConfirmFor, claudeWorkers, codexHistory, codexWorkers, geminiWorkers,
-    parseCapacity, serverHistory,
-} from '../../extension/ai-tracker@danielmapar/lib/workersModel.js';
 
 let passed = 0;
 let failed = 0;
@@ -47,73 +43,6 @@ function eq(got, want, msg) {
 }
 
 // ---------- 1. Strict canonical URL validation matrix (AT-SEC-2, AT-SEC-7, R2-11, R10-04) ----------
-eq(safeClaudeLink('https://claude.ai/code?environment=env_OK'), 'https://claude.ai/code?environment=env_OK', 'valid Claude link');
-eq(safeClaudeLink('https://claude.ai:443/code?environment=env_123'), 'https://claude.ai/code?environment=env_123', 'Claude :443 canonicalizes');
-eq(safeClaudeLink('https://CLAUDE.AI/code/session/1'), 'https://claude.ai/code/session/1', 'Claude uppercase host canonicalizes');
-eq(
-    safeClaudeLink('https://claude.ai/code/env_1%26x%3D2%23frag?environment=env_OK'),
-    'https://claude.ai/code/env_1%26x%3D2%23frag?environment=env_OK',
-    'Claude link preserves %26, %3D, %23 in path verbatim with benign environment query',
-);
-
-for (const bad of [
-    'https://attacker.com@claude.ai/code',
-    'https://claude.ai@attacker.com/code',
-    'https://claude.ai:8443/code',
-    'https://claude.ai:80/code',
-    'http://claude.ai/code',
-    'https://claude.ai.evil.com/code',
-    'https://claude.ai/other-path',
-    'https://claude.ai/code/../admin',
-    'https://claude.ai/code/%2e%2e/admin',
-    'https://claude.ai/code/%2E%2E/admin',
-    'https://claude.ai/code?environment=bad_%ZZ',
-    'https://claude.ai/code?environment=env_OK&token=CANARY_QUERY',
-    'https://claude.ai/code?token=CANARY_QUERY',
-    'https://claude.ai/code?environment=',
-    'https://claude.ai/code?environment=env_1%26x%3D2%23frag',
-    'https://claude.ai/code\\evil',
-    'https://claude.ai/code%2f..%2fadmin',
-    'https://claude.ai/code%5cevil',
-    'https://claude.ai/code%40evil',
-    'https://claude.ai/code#fragment',
-    'https://claude.ai/code\r\nX-Inject: 1',
-    'https://claude.ai/code\x00',
-    'https://claude.ai/code evil',
-    'https://antigravity.google.com',
-]) {
-    eq(safeClaudeLink(bad), null, `safeClaudeLink rejects ${JSON.stringify(bad)}`);
-}
-
-eq(safeAntigravityLink('https://antigravity.google.com'), 'https://antigravity.google.com', 'valid Antigravity root');
-eq(safeAntigravityLink('https://antigravity.google.com/'), 'https://antigravity.google.com', 'Antigravity root slash canonicalizes');
-eq(safeAntigravityLink('https://antigravity.google.com:443/remote/env_OK'), 'https://antigravity.google.com/remote/env_OK', 'Antigravity :443 canonicalizes');
-eq(
-    safeAntigravityLink('https://antigravity.google.com/remote/a%26b%3D1%23c'),
-    'https://antigravity.google.com/remote/a%26b%3D1%23c',
-    'Antigravity link preserves %26, %3D, %23 in path verbatim',
-);
-
-for (const bad of [
-    'https://evil@antigravity.google.com',
-    'https://antigravity.google.com:8443/remote',
-    'https://antigravity.google.com.evil.com/remote',
-    'https://claude.ai/code',
-    'https://antigravity.google.com/a\\b',
-    'https://antigravity.google.com/a#frag',
-    'https://antigravity.google.com/a/../b',
-    'https://antigravity.google.com/%2e%2e/secret',
-    'https://antigravity.google.com/remote/env_OK?token=CANARY_QUERY',
-    'https://antigravity.google.com/remote/a%26b?k=1%262%3D3%234',
-    'https://antigravity.google.com/remote?x=%ZZ',
-    'https://antigravity.google.com/a\n',
-]) {
-    eq(safeAntigravityLink(bad), null, `safeAntigravityLink rejects ${JSON.stringify(bad)}`);
-}
-
-eq(safeLink('https://claude.ai/code?environment=x', 'claude.ai'), 'https://claude.ai/code?environment=x', 'safeLink dispatches Claude');
-eq(safeLink('https://claude.ai/code?environment=x', 'antigravity.google.com'), null, 'safeLink blocks cross-host');
-
 eq(safeTailscaleUrl('https://rex-fedora.tail624f02.ts.net/'), 'https://rex-fedora.tail624f02.ts.net', 'Tailscale HTTPS canonicalizes');
 eq(safeTailscaleUrl('https://rex-fedora.tail624f02.ts.net:443'), 'https://rex-fedora.tail624f02.ts.net', 'Tailscale HTTPS :443 canonicalizes');
 for (const bad of [
@@ -572,7 +501,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'userB@example.com'},
         usage: {plan: 'ultra', windows: [{label: '5-hour', pct: 80}]},
         tokens: {today_total: 1000, today_output: 100, today_uncached_input: 50},
-        workers: {daemon: {service_active: true, state: 'Connected'}, sessions: {total: 0, connected: 0}},
     }, new Set(['gemini.usage']));
     eq(m.account.plan, null, 'pending usage must NEVER assign previous account plan to account B');
 }
@@ -581,7 +509,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
     const m = buildModel('gemini', {
         account: {logged_in: true, email: 'userB@example.com'},
         usage: {account_email: 'userA@example.com', plan: 'ultra', windows: [{label: '5-hour', pct: 80}]},
-        workers: {daemon: {service_active: true, state: 'Connected'}, sessions: {total: 0, connected: 0}},
     });
     eq(m.account.plan, null, 'mismatched account_email must NEVER leak plan');
     eq(m.usage.windows.length, 0, 'mismatched account_email must NEVER render previous account windows');
@@ -601,7 +528,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
     const m = buildModel('gemini', {
         account: {logged_in: false},
         usage: {error: 'Google is rate-limiting quota checks'},
-        workers: {daemon: {service_active: false}, sessions: {total: 0, connected: 0}},
     });
     eq(m.account.loggedIn, false, 'signed-out Gemini loggedIn=false');
     eq(m.account.meta, 'Log in to Antigravity to see your limits', 'signed-out Gemini preserves sign-in guidance');
@@ -648,7 +574,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
             error: 'Quota unavailable for API key',
             stale: {plan: 'ultra', windows: [{label: '5-hour · Gemini', pct: 80}], fetched_at: 1000},
         },
-        workers: {daemon: {service_active: true, state: 'Connected', observation: 'verified'}, sessions: {total: 0, connected: 0}},
     });
     eq(mApiKey.account.state, 'api_key', 'R6-05: API-key account uses distinct api_key state');
     eq(mApiKey.account.title, 'API key', 'R7-08: API-key account title is API key');
@@ -678,7 +603,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt'},
         usage: {windows: [{label: 'Weekly', pct: 20}]},
         tokens: {today: 1000, last_7_days: 7000, lifetime: 50000},
-        workers: {service: {running: true, relay: {status: 'connected'}}, watchdog: {timer_active: true}, ssh: {active: true}},
     }, new Set(), new Set(['codex.usage', 'codex.tokens']));
     eq(m.usage.incomplete, true, 'unfinished usage marked incomplete');
     eq(m.tokens.aside, 'saved · incomplete', 'unfinished tokens marked saved · incomplete');
@@ -705,7 +629,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
         usage: {windows: [{label: 'Weekly', pct: 10}]},
         tokens: {today_total: 182000000, today_output: 940000, today_uncached_input: 2100},
-        workers: {server: {service_active: true, state: 'Connected'}, sessions: {total: 0, connected: 0}, auto_connect: true},
     }, new Set(), new Set(), {snapshotDay: yesterday, midnight});
     eq(claudeOldSnap.tokens, null, 'midnight rollover hides yesterday Claude Tokens today from disk snapshot');
 
@@ -713,7 +636,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
         usage: {windows: [{label: 'Weekly', pct: 10}]},
         tokens: {today_total: 182000000, today_output: 940000, today_uncached_input: 2100},
-        workers: {server: {service_active: true, state: 'Connected'}, sessions: {total: 0, connected: 0}, auto_connect: true},
     }, new Set(), new Set(), {snapshotDay: midnight + 60, midnight});
     check(claudeTodaySnap.tokens !== null, 'same-day disk snapshot keeps Claude Tokens today');
 
@@ -724,7 +646,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt'},
         usage: {windows: [{label: 'Weekly', pct: 10}]},
         tokens: {today: 24500000, last_7_days: 152000000, lifetime: 1840000000},
-        workers: {service: {running: true, relay: {status: 'connected'}}, watchdog: {timer_active: true}, ssh: {active: true}},
     }, new Set(), new Set(), {snapshotDay: midnight + 60, midnight: nextDayMidnight});
     eq(codexRolled.tokens.tiles[0].value, '–', 'R3-11: live midnight rollover clears Codex today');
     eq(codexRolled.tokens.tiles[1].value, '152.0M', 'R3-11: live midnight rollover preserves Codex 7-day');
@@ -746,7 +667,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
         usage: {windows: [{label: 'Weekly', pct: 10}]},
         tokens: {today_total: 12300, today_output: 100, today_uncached_input: 50, collection_day: yesterday},
-        workers: {server: {service_active: true, state: 'Connected', observation: 'verified'}, sessions: {total: 0, connected: 0}, auto_connect: true},
     }, new Set(), new Set(), {snapshotDay: midnight + 10, midnight});
     eq(claudeMidSpan.tokens, null, 'R4-10: Claude per-part yesterday collection_day hides Tokens today');
 
@@ -782,255 +702,11 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
         usage: {windows: [{label: 'Weekly', pct: 10}]},
         tokens: {today_total: 12300, today_output: 100, today_uncached_input: 50},
-        workers: {server: {service_active: true, state: 'Connected', observation: 'verified'}, sessions: {total: 0, connected: 0}, auto_connect: true},
     }, new Set(), new Set(), {snapshotDay: yStr, midnight});
     eq(claudeCivilPrev.tokens, null, 'R5-09: civil-date snapshotDay yesterday hides Claude Tokens today');
 }
 
 {
-    // R5-03: Missing observation MUST NOT produce Start buttons or "Remote access healthy" across all 3 providers!
-    const cwNoObsDown = claudeWorkers({server: {service_active: false, sessions: []}, sessions: {total: 0, connected: 0}, auto_connect: true});
-    eq(cwNoObsDown.rows[0].chip, 'Unknown', 'R5-03: Claude service_active:false without observation is Unknown');
-    eq(cwNoObsDown.rows[0].action, undefined, 'R5-03: Claude service_active:false without observation offers NO Start');
-
-    const mClaudeNoObsConn = buildModel('claude', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {server: {service_active: true, state: 'Connected', capacity: '0/32', sessions: []}, sessions: {total: 0, connected: 0}, auto_connect: true},
-    });
-    eq(mClaudeNoObsConn.remote.rows[0].chip, 'Unknown', 'R5-03: Claude Connected without observation is Unknown');
-    check(mClaudeNoObsConn.summary !== 'Remote access healthy', 'R5-03: Claude Connected without observation is NOT healthy');
-
-    const xwNoObsDown = codexWorkers({
-        service: {running: false, relay: {}},
-        watchdog: {timer_active: false},
-        ssh: {active: false},
-        stray_servers: 0,
-    });
-    eq(xwNoObsDown.rows[0].action, undefined, 'R5-03: Codex running:false without observation offers NO Start');
-    eq(xwNoObsDown.rows[1].action, undefined, 'R5-03: Codex timer_active:false without observation offers NO Turn on');
-    eq(xwNoObsDown.rows[2].chip, 'Unknown', 'R5-03: Codex ssh.active:false without observation is Unknown');
-
-    const mCodexNoObsConn = buildModel('codex', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
-    });
-    check(mCodexNoObsConn.summary !== 'Remote access healthy', 'R5-03: Codex relay connected without observation is NOT healthy');
-
-    const gwNoObsDown = geminiWorkers({daemon: {service_active: false}, sessions: {total: 0, connected: 0}});
-    eq(gwNoObsDown.rows[0].action, undefined, 'R5-03: Gemini service_active:false without observation offers NO Start');
-
-    const mGeminiNoObsConn = buildModel('gemini', {
-        account: {logged_in: true, email: 'a@example.com'},
-        usage: {plan: 'pro', windows: [{label: '5-hour · Gemini', pct: 10}]},
-        workers: {daemon: {service_active: true, state: 'Connected'}, sessions: {total: 0, connected: 0}},
-    });
-    check(mGeminiNoObsConn.summary !== 'Remote access healthy', 'R5-03: Gemini Connected without observation is NOT healthy');
-
-    // R5-03: Exact real collector watchdog payload using timer_state: "reloading" renders calm Reloading…!
-    const xwRealWatchdogReload = codexWorkers({
-        service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-        watchdog: {timer_active: null, timer_state: 'reloading', observation: 'unverified'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    });
-    eq(xwRealWatchdogReload.rows[1].level, 'idle', 'R5-03: collector watchdog timer_state=reloading is calm idle');
-    eq(xwRealWatchdogReload.rows[1].chip, 'Reloading…', 'R5-03: collector watchdog timer_state=reloading renders Reloading…');
-    eq(xwRealWatchdogReload.rows[1].action, undefined, 'R5-03: collector watchdog timer_state=reloading offers no Turn on');
-
-    // R6-06: Strict 'verified'-only vocabulary (observation='ok' rejected) & contradictory stopped+connected reconciliation.
-    const cwObsOk = claudeWorkers({
-        server: {service_active: true, state: 'Connected', observation: 'ok', sessions: []},
-        sessions: {total: 0, connected: 0}, auto_connect: true,
-    });
-    eq(cwObsOk.rows[0].chip, 'Unknown', 'R6-06: observation="ok" is NOT treated as verified on Claude');
-    const cwObsOkDown = claudeWorkers({
-        server: {service_active: false, observation: 'ok', sessions: []},
-        sessions: {total: 0, connected: 0}, auto_connect: true,
-    });
-    eq(cwObsOkDown.rows[0].action, undefined, 'R6-06: observation="ok" stopped Claude offers NO Start');
-
-    const xwContra = codexWorkers({
-        service: {running: false, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-        watchdog: {timer_active: true, observation: 'verified'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    });
-    eq(xwContra.rows[0].chip, 'Unknown', 'R6-06: Codex running:false + relay connected renders Unknown');
-    eq(xwContra.rows[0].action, undefined, 'R6-06: contradictory Codex stopped+connected offers NO Start service');
-
-    const cwContra = claudeWorkers({
-        server: {service_active: false, state: 'Connected', observation: 'verified', sessions: []},
-        sessions: {total: 0, connected: 0}, auto_connect: true,
-    });
-    eq(cwContra.rows[0].chip, 'Unknown', 'R6-06: Claude service_active:false + Connected renders Unknown');
-    eq(cwContra.rows[0].action, undefined, 'R6-06: contradictory Claude stopped+connected offers NO Start server');
-
-    const gwContra = geminiWorkers({
-        daemon: {service_active: false, state: 'Connected', observation: 'verified'},
-        sessions: {total: 0, connected: 0},
-    });
-    eq(gwContra.rows[0].chip, 'Unknown', 'R6-06: Gemini service_active:false + Connected renders Unknown');
-    eq(gwContra.rows[0].action, undefined, 'R6-06: contradictory Gemini stopped+connected offers NO Start daemon');
-
-    // R7-04: Unavailable/unverified terminal session scans render Unknown + warning (NEVER None / Remote access healthy).
-    const mClaudeUnavailSes = buildModel('claude', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            server: {service_active: true, state: 'Connected', observation: 'verified', capacity: '0/32', sessions: []},
-            sessions: {total: 0, connected: 0, not_connected: [], observation: 'unavailable'},
-            auto_connect: true,
-        },
-    });
-    eq(mClaudeUnavailSes.remote.rows[1].chip, 'Unknown', 'R7-04: Claude unavailable sessions chip is Unknown (not None)');
-    eq(mClaudeUnavailSes.remote.rows[1].level, 'warn', 'R7-04: Claude unavailable sessions level is warn');
-    check(mClaudeUnavailSes.summary !== 'Remote access healthy',
-        `R7-04: Claude unavailable sessions never claims Remote access healthy: ${mClaudeUnavailSes.summary}`);
-
-    const mGeminiUnavailSes = buildModel('gemini', {
-        account: {logged_in: true, email: 'a@example.com', observation: 'verified'},
-        usage: {plan: 'pro', windows: [{label: '5-hour · Gemini', pct: 10}]},
-        workers: {
-            daemon: {service_active: true, state: 'Connected', observation: 'verified', instance_name: 'devbox'},
-            sessions: {total: 0, connected: 0, observation: 'unavailable'},
-        },
-    });
-    eq(mGeminiUnavailSes.remote.rows[1].chip, 'Unknown', 'R7-04: Gemini unavailable sessions chip is Unknown (not None)');
-    eq(mGeminiUnavailSes.remote.rows[1].level, 'warn', 'R7-04: Gemini unavailable sessions level is warn');
-    check(mGeminiUnavailSes.summary !== 'Remote access healthy',
-        `R7-04: Gemini unavailable sessions never claims Remote access healthy: ${mGeminiUnavailSes.summary}`);
-
-    const mClaudeVerifiedZeroSes = buildModel('claude', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            server: {service_active: true, state: 'Connected', observation: 'verified', capacity: '0/32', sessions: []},
-            sessions: {total: 0, connected: 0, not_connected: [], observation: 'verified'},
-            auto_connect: true,
-        },
-    });
-    eq(mClaudeVerifiedZeroSes.remote.rows[1].chip, 'None', 'R7-04: verified zero sessions preserves None chip');
-    eq(mClaudeVerifiedZeroSes.summary, 'Remote access healthy', 'R7-04: verified zero sessions stays Remote access healthy');
-
-    // R7-05: Two-frame Codex sequence — stopped process discovery while codex.relay is pending MUST NOT offer Start!
-    const xwFrame1 = codexWorkers({
-        service: {running: false, observation: 'verified', relay: null},
-        watchdog: {timer_active: true, observation: 'verified'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    }, new Set(['codex.relay']));
-    eq(xwFrame1.rows[0].level, 'idle', 'R7-05 Frame 1: stopped Codex with pending relay stays calm idle');
-    eq(xwFrame1.rows[0].chip, 'Checking…', 'R7-05 Frame 1: stopped Codex with pending relay shows Checking…');
-    eq(xwFrame1.rows[0].action, undefined, 'R7-05 Frame 1: pending relay suppresses codex-start button');
-
-    const xwFrame2Contra = codexWorkers({
-        service: {running: false, observation: 'verified', relay: {status: 'connected', connected: true, observation: 'verified'}},
-        watchdog: {timer_active: true, observation: 'verified'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    }, new Set());
-    eq(xwFrame2Contra.rows[0].chip, 'Unknown', 'R7-05 Frame 2 (connected): contradictory stopped+connected shows Unknown');
-    eq(xwFrame2Contra.rows[0].action, undefined, 'R7-05 Frame 2 (connected): still suppresses codex-start button');
-
-    const xwFrame2Down = codexWorkers({
-        service: {running: false, observation: 'verified', relay: {status: 'service not running', observation: 'verified'}},
-        watchdog: {timer_active: true, observation: 'verified'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    }, new Set());
-    eq(xwFrame2Down.rows[0].action?.id, 'codex-start', 'R7-05 Frame 2 (down): resolved stopped service offers Start service');
-
-    // R8-05: Full 5-state Codex relay matrix — early stream termination (_unfinished) and missing/unavailable/unverified
-    // relay MUST surface Unknown and suppress Start service; only conclusive verified down enables Start service.
-    const mCodexEarlyTerm = buildModel('codex', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt', observation: 'verified'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        tokens: {today: 100, last_7_days: 700, lifetime: 5000},
-        workers: {
-            service: {running: false, observation: 'verified', relay: {status: 'service not running', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
-    }, new Set(), new Set(['codex.relay']));
-    eq(mCodexEarlyTerm.remote.rows[0].level, 'warn', 'R8-05 (early termination): unfinished codex.relay is warn');
-    eq(mCodexEarlyTerm.remote.rows[0].chip, 'Unknown', 'R8-05 (early termination): unfinished codex.relay shows Unknown');
-    eq(mCodexEarlyTerm.remote.rows[0].detail, 'Relay status unavailable', 'R8-05 (early termination): explains relay unavailable');
-    eq(mCodexEarlyTerm.remote.rows[0].action, undefined, 'R8-05 (early termination): suppresses Start service');
-
-    for (const [label, relayObj] of [
-        ['null relay', null],
-        ['empty relay', {}],
-        ['unavailable relay', {status: 'unavailable', observation: 'unavailable'}],
-        ['unverified relay', {status: 'service not running', observation: 'unverified'}],
-        ['null connected', {status: 'service not running', connected: null, observation: 'verified'}],
-    ]) {
-        const xwUnavail = codexWorkers({
-            service: {running: false, observation: 'verified', relay: relayObj},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        }, new Set());
-        eq(xwUnavail.rows[0].chip, 'Unknown', `R8-05 (${label}): stopped Codex renders Unknown`);
-        eq(xwUnavail.rows[0].action, undefined, `R8-05 (${label}): stopped Codex suppresses Start service`);
-    }
-
-    const xwVerifiedBoolDown = codexWorkers({
-        service: {running: false, observation: 'verified', relay: {connected: false, observation: 'verified'}},
-        watchdog: {timer_active: true, observation: 'verified'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    }, new Set());
-    eq(xwVerifiedBoolDown.rows[0].action?.id, 'codex-start', 'R8-05: verified connected=false enables Start service');
-
-    // R9-04: Explicit allowlist of conclusively down relay states — connecting renders calm Connecting…,
-    // unfamiliar statuses (renegotiating) render Unknown, and neither exposes Start service!
-    for (const [label, running, relayObj] of [
-        ['stopped + connecting', false, {status: 'connecting', observation: 'verified'}],
-        ['stopped + connecting + connected:false', false, {status: 'connecting', connected: false, observation: 'verified'}],
-        ['running + connecting', true, {status: 'connecting', observation: 'verified'}],
-    ]) {
-        const xwConn = codexWorkers({
-            service: {running, observation: 'verified', relay: relayObj},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        }, new Set());
-        eq(xwConn.rows[0].level, 'idle', `R9-04 (${label}): renders calm idle`);
-        eq(xwConn.rows[0].chip, 'Connecting…', `R9-04 (${label}): chip is Connecting…`);
-        eq(xwConn.rows[0].action, undefined, `R9-04 (${label}): suppresses Start/Restart action`);
-    }
-
-    for (const [label, relayObj] of [
-        ['unfamiliar status renegotiating', {status: 'renegotiating', observation: 'verified'}],
-        ['unfamiliar status with connected:false', {status: 'renegotiating', connected: false, observation: 'verified'}],
-    ]) {
-        const xwUnfam = codexWorkers({
-            service: {running: false, observation: 'verified', relay: relayObj},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        }, new Set());
-        eq(xwUnfam.rows[0].level, 'warn', `R9-04 (${label}): renders warn`);
-        eq(xwUnfam.rows[0].chip, 'Unknown', `R9-04 (${label}): renders Unknown`);
-        eq(xwUnfam.rows[0].action, undefined, `R9-04 (${label}): suppresses Start service`);
-    }
-
-    const xwHeldByDesktop = codexWorkers({
-        service: {running: false, observation: 'verified', relay: {status: 'errored', observation: 'verified'}},
-        watchdog: {timer_active: true, observation: 'verified', relay_held_by: 'Codex Desktop'},
-        ssh: {active: true, observation: 'verified'},
-        stray_servers: 0,
-    }, new Set());
-    eq(xwHeldByDesktop.rows[0].action, undefined, 'R9-04: errored relay held by Codex Desktop suppresses Start service');
-
     // R8-03 & R11-07: Codex account identity prefers explicit account_id (`id:<lower>`) over email
     // and rejects email-only or other-account_id stale values when the active account has an account_id!
     const idOnlyAcc = {
@@ -1047,12 +723,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: idOnlyAcc,
         usage: {account_email: 'other@example.com', plan: 'pro', windows: [{label: 'Weekly', pct: 42}]},
         tokens: {account_email: 'other@example.com', today: 900, last_7_days: 7000, lifetime: 99000},
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
     });
     eq(idOnlyModel.account.loggedIn, true, 'R8-03: ID-only Codex account is loggedIn');
     eq(idOnlyModel.account.title, 'Signed in', 'R8-03: ID-only Codex account title is Signed in');
@@ -1082,12 +752,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
             error: 'timeout',
             stale: {account_email: 'same@example.com', today: 500, last_7_days: 5000, lifetime: 99000, fetched_at: 1700000000},
         },
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
     });
     eq(sharedEmailModel.usage.windows.length, 0, 'R11-07: email-only stale usage rejected on ID-bearing Account B');
     eq(sharedEmailModel.tokens, null, 'R11-07: email-only stale tokens rejected on ID-bearing Account B');
@@ -1096,12 +760,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: accB,
         usage: {account_id: 'acct_A', account_email: 'same@example.com', windows: [{label: 'Weekly', pct: 77}]},
         tokens: {account_id: 'acct_A', account_email: 'same@example.com', today: 400, last_7_days: 4000, lifetime: 88000},
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
     });
     eq(sharedEmailWrongIdModel.usage.windows.length, 0, 'R11-07: acct_A usage rejected on acct_B with same email');
     eq(sharedEmailWrongIdModel.tokens, null, 'R11-07: acct_A tokens rejected on acct_B with same email');
@@ -1117,12 +775,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         tokens: {
             error: 'timeout',
             stale: {today: 300, last_7_days: 3000, lifetime: 77000, fetched_at: 1700000000},
-        },
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
         },
     });
     eq(untaggedStaleModel.usage.windows.length, 0, 'R12-09: untagged stale usage rejected for ID-bearing Account B');
@@ -1144,113 +796,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         'R12-09: oversized >256-char account_id fails closed instead of falling back to email');
     eq(accountMatches({account_id: 'x'.repeat(257)}, {accountId: id200B, email: null}, {requireTag: false}), false,
         'R12-09: corrupt oversized source account_id fails closed even when requireTag=false');
-
-    // R12-04: Defense-in-depth redaction on Codex relay serverName (both kv & YAML comma forms).
-    for (const [label, rawName, forbidden] of [
-        ['token kv', 'lab token=TEST_HOST', 'TEST_HOST'],
-        ['yaml comma', 'lab password: alpha, TEST_TAIL', 'TEST_TAIL'],
-    ]) {
-        const xwPoison = codexWorkers({
-            service: {running: true, observation: 'verified', relay: {status: 'connected', name: rawName, observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        });
-        check(!xwPoison.rows[0].detail.includes(forbidden),
-            `R12-04 (${label}): Codex relay serverName redacts ${forbidden}: ${xwPoison.rows[0].detail}`);
-        check(xwPoison.rows[0].detail.includes('Phone link connected · lab '),
-            `R12-04 (${label}): Codex relay serverName preserves benign prefix: ${xwPoison.rows[0].detail}`);
-    }
-
-    // R12-05 & R13-04: Connected Claude server with capacity_verified=false NEVER renders "Connected · 0/32 sessions"
-    // AND suppresses the clickable claude.ai/code session link when occupancy/capacity is unverified.
-    const cwUnvCap = claudeWorkers({
-        server: {
-            service_active: true, state: 'Connected', observation: 'verified',
-            connectivity_observation: 'verified', occupancy_observation: 'unverified',
-            capacity: '0/32', capacity_verified: false, link: 'https://claude.ai/code?environment=env_UNV', sessions: [],
-        },
-        sessions: {total: 0, connected: 0, observation: 'verified'},
-        auto_connect: true,
-    });
-    eq(cwUnvCap.rows[0].detail, 'Connected · Capacity unverified',
-        'R12-05: Connected Claude with capacity_verified=false shows Capacity unverified (not 0/32 sessions)');
-    check(!cwUnvCap.rows[0].detail.includes('0/32'), 'R12-05: unverified Connected Claude never displays 0/32');
-    eq(cwUnvCap.link, null, 'R13-04: unverified Claude capacity/occupancy suppresses clickable claude.ai link');
-
-    const cwVerCap = claudeWorkers({
-        server: {
-            service_active: true, state: 'Connected', observation: 'verified',
-            connectivity_observation: 'verified', occupancy_observation: 'verified',
-            capacity: '1/32', capacity_verified: true, link: 'https://claude.ai/code?environment=env_VER', sessions: ['a'],
-        },
-        sessions: {total: 0, connected: 0, observation: 'verified'},
-        auto_connect: true,
-    });
-    eq(cwVerCap.link, 'https://claude.ai/code?environment=env_VER', 'R13-04: verified Claude occupancy preserves clickable link');
-
-    // R14-04: Affirmative capacity_verified === true && occupancy_observation === 'verified' required for link & session count.
-    for (const [label, extra] of [
-        ['absent capacity_verified', {occupancy_observation: 'verified'}],
-        ['null capacity_verified', {capacity_verified: null, occupancy_observation: 'verified'}],
-        ['missing occupancy_observation', {capacity_verified: true}],
-        ['unverified occupancy_observation', {capacity_verified: true, occupancy_observation: 'unverified'}],
-    ]) {
-        const cwGate = claudeWorkers({
-            server: {
-                service_active: true, state: 'Connected', observation: 'verified',
-                connectivity_observation: 'verified', capacity: '0/32',
-                link: 'https://claude.ai/code?environment=env_GATE', sessions: [], ...extra,
-            },
-            sessions: {total: 0, connected: 0, observation: 'verified'},
-            auto_connect: true,
-        });
-        eq(cwGate.link, null, `R14-04 (${label}): suppresses clickable claude.ai link`);
-        eq(cwGate.rows[0].detail, 'Connected · Capacity unverified',
-            `R14-04 (${label}): shows Capacity unverified instead of 0/32 sessions`);
-    }
-
-    // R15-09: Strict parsed capacity bounds (0 <= used <= max <= 64) required alongside affirmative verification flags.
-    for (const [label, badCap] of [
-        ['oversized 65/65', '65/65'],
-        ['used > max 33/32', '33/32'],
-        ['zero max 0/0', '0/0'],
-        ['malformed bogus', 'bogus'],
-        ['null capacity', null],
-        ['array ["0/32"] (R16-06)', ['0/32']],
-        ['object {toString} (R16-06)', {toString: () => '0/32'}],
-        ['number 0 (R16-06)', 0],
-    ]) {
-        eq(parseCapacity(badCap), null, `R15-09/R16-06 (${label}): parseCapacity rejects invalid capacity`);
-        const srvObj = {
-            service_active: true, state: 'Connected', observation: 'verified',
-            connectivity_observation: 'verified', occupancy_observation: 'verified',
-            capacity_verified: true, capacity: badCap,
-            link: 'https://claude.ai/code?environment=env_BADCAP', sessions: [],
-        };
-        const cwBadCap = claudeWorkers({
-            server: srvObj,
-            sessions: {total: 0, connected: 0, observation: 'verified'},
-            auto_connect: true,
-        });
-        eq(cwBadCap.rows[0].detail, 'Connected · Capacity unverified',
-            `R15-09/R16-06 (${label}): invalid capacity displays Capacity unverified`);
-        eq(cwBadCap.link, null, `R15-09/R16-06 (${label}): invalid capacity suppresses clickable claude.ai link`);
-        check(claudeRestartConfirmFor(srvObj, false) !== null,
-            `R15-09/R16-06 (${label}): invalid capacity never permits 1-click restart`);
-    }
-    const cwValidCap = claudeWorkers({
-        server: {
-            service_active: true, state: 'Connected', observation: 'verified',
-            connectivity_observation: 'verified', occupancy_observation: 'verified',
-            capacity_verified: true, capacity: '2/32',
-            link: 'https://claude.ai/code?environment=env_OKCAP', sessions: ['s1', 's2'],
-        },
-        sessions: {total: 0, connected: 0, observation: 'verified'},
-        auto_connect: true,
-    });
-    eq(cwValidCap.rows[0].detail, 'Connected · 2/32 sessions', 'R15-09: valid 2/32 displays live session count');
-    eq(cwValidCap.link, 'https://claude.ai/code?environment=env_OKCAP', 'R15-09: valid 2/32 preserves clickable link');
 
     // Neon R15-01 & Astra R15-10: Personal Claude org === email suppresses cleanly; email org names never render `[redacted-email]`.
     const accPersonalOrg = accountModel('claude', {
@@ -1293,6 +838,13 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
     eq(planName('token=CANARYPLAN'), null, 'R14-05: planName rejects secret-bearing token=CANARYPLAN');
     eq(planName('pro token=CANARYPLAN'), null, 'R14-05: planName rejects mixed pro token=CANARYPLAN');
     eq(planName('google_ai_ultra'), 'Ultra', 'R14-05: planName preserves google_ai_ultra -> Ultra');
+    for (const type of ['amazonBedrock', 'gcp']) {
+        const external = accountModel('codex', {type, logged_in: true, observation: 'verified'});
+        eq(external.state, 'external', 'Codex recognizes ' + type);
+        eq(external.canSwitch, false, 'No account switch for ' + type);
+    }
+    eq(planName('promax'), 'Pro Max', 'Current Codex Pro Max tier');
+    eq(planName('edu_plus'), 'Edu Plus', 'Current Codex Edu tier');
     eq(planName('max_5x'), 'Max 5x', 'R14-05: planName preserves valid benign plan max_5x');
     const accPoisonPlan = accountModel('codex', {
         logged_in: true, email: 'a@example.com', plan: 'token=CANARYPLAN',
@@ -1310,12 +862,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
             windows: [{label: 'Weekly · token=TEST_OTHER', pct: 98}],
             limit_reached: 'primary token=TEST_LR',
         },
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
     });
     check(!mRedQuota.usage.windows[0].label.includes('TEST_OTHER') && mRedQuota.usage.windows[0].label.includes('[redacted]'),
         `R13-05: quota window label redacts embedded token: ${mRedQuota.usage.windows[0].label}`);
@@ -1326,12 +872,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         usage: {
             account_email: 'a@example.com',
             windows: [{label: 'Weekly · token=TEST_OTHER', pct: 98}],
-        },
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
         },
     });
     check(!mRedQuotaSummary.summary.includes('TEST_OTHER') && mRedQuotaSummary.summary.includes('token=[redacted]'),
@@ -1370,12 +910,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
                     today: 5000, last_7_days: 50000, lifetime: 999999,
                 },
             },
-            workers: {
-                service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-                watchdog: {timer_active: true, observation: 'verified'},
-                ssh: {active: true, observation: 'verified'},
-                stray_servers: 0,
-            },
         });
         eq(accountIdentity({logged_in: true, account_id: badId, email: 'shared@example.com'}), null,
             `R13-06/R14-06 (${label}): accountIdentity returns null`);
@@ -1411,10 +945,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         const m33 = buildModel('claude', {
             account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
             usage: {account_email: 'a@example.com', windows: w33},
-            workers: {
-                server: {service_active: true, state: 'Connected', observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'verified', capacity_verified: true, capacity: '0/32', sessions: []},
-                sessions: {total: 0, connected: 0, observation: 'verified'}, auto_connect: true,
-            },
         });
         eq(m33.usage.windows.length, MAX_WINDOWS_PER_PROVIDER, 'R14-07: 33-window fixture capped to 32');
         eq(m33.usage.omittedWindows, 1, 'R14-07: 33-window fixture reports 1 omitted');
@@ -1433,10 +963,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         const m1002 = buildModel('claude', {
             account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
             usage: {account_email: 'a@example.com', windows: w1002},
-            workers: {
-                server: {service_active: true, state: 'Connected', observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'verified', capacity_verified: true, capacity: '0/32', sessions: []},
-                sessions: {total: 0, connected: 0, observation: 'verified'}, auto_connect: true,
-            },
         });
         eq(m1002.usage.windows.length, MAX_WINDOWS_PER_PROVIDER, 'R14-07: 1,002-window fixture capped to 32');
         eq(m1002.usage.windows[0].label, '5-hour', 'R14-07: base primary 5-hour presented first');
@@ -1452,20 +978,12 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         const mOmitBad = buildModel('claude', {
             account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
             usage: {account_email: 'a@example.com', windows: w32Low, omitted_windows: 1, highest_pct: 100},
-            workers: {
-                server: {service_active: true, state: 'Connected', observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'verified', capacity_verified: true, capacity: '0/32', sessions: []},
-                sessions: {total: 0, connected: 0, observation: 'verified'}, auto_connect: true,
-            },
         });
         eq(mOmitBad.level, 'bad', 'R15-07: omitted window with highest_pct=100 raises severity to bad (never ok)');
         check(mOmitBad.summary.includes('Limit reached'), `R15-07: highest_pct=100 reports Limit reached: ${mOmitBad.summary}`);
         const mOmitWarn = buildModel('claude', {
             account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
             usage: {account_email: 'a@example.com', windows: w32Low, omitted_windows: 2, highest_pct: 85},
-            workers: {
-                server: {service_active: true, state: 'Connected', observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'verified', capacity_verified: true, capacity: '0/32', sessions: []},
-                sessions: {total: 0, connected: 0, observation: 'verified'}, auto_connect: true,
-            },
         });
         eq(mOmitWarn.level, 'warn', 'R15-07: omitted window with highest_pct=85 raises severity to warn');
         check(mOmitWarn.summary.includes('Near limit (85%)'), `R15-07: highest_pct=85 reports Near limit (85%): ${mOmitWarn.summary}`);
@@ -1480,19 +998,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         'R12-11: extra_usage 100% displays 100% of monthly');
     eq(usageModel({windows: [], extra_usage: {pct: 105.4}}).extras[0].value, '105% of monthly',
         'R12-11: extra_usage >=100% overage (105.4%) displays 105% of monthly');
-
-    // R11-05: Defense-in-depth redaction on Gemini daemon instance_name.
-    const gwPoisonInst = geminiWorkers({
-        daemon: {
-            service_active: true, state: 'Connected', observation: 'verified',
-            instance_name: 'lab token=CANARY_HOST',
-        },
-        sessions: {total: 0, connected: 0, observation: 'verified'},
-    });
-    check(!gwPoisonInst.rows[0].detail.includes('CANARY_HOST'),
-        `R11-05: Gemini instance_name redacts embedded credential: ${gwPoisonInst.rows[0].detail}`);
-    eq(gwPoisonInst.rows[0].detail, 'Connected · lab token=[redacted]',
-        'R11-05: Gemini instance_name keeps non-secret prefix with redacted credential');
 
     // R11-10: Fractional quotas 99.4%/99.5%/99.9%/100% display consistency & no "~<1m" projection.
     eq(displayPct(99.4), 99, 'R11-10: 99.4% displays 99');
@@ -1509,22 +1014,12 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
     const m995 = buildModel('claude', {
         account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
         usage: {windows: [{label: '5-hour', pct: 99.5, resets_at: nowT + 3600}]},
-        workers: {
-            server: {service_active: true, state: 'Connected', observation: 'verified', capacity: '0/32', sessions: []},
-            sessions: {total: 0, connected: 0, observation: 'verified'},
-            auto_connect: true,
-        },
     });
     check(m995.summary.includes('5-hour at 99%') && !m995.summary.includes('100%'),
         `R11-10: 99.5% banner summary shows 99% (never 100%): ${m995.summary}`);
     const m100 = buildModel('claude', {
         account: {logged_in: true, email: 'a@example.com', plan: 'pro', observation: 'verified'},
         usage: {windows: [{label: '5-hour', pct: 100, resets_at: nowT + 3600}]},
-        workers: {
-            server: {service_active: true, state: 'Connected', observation: 'verified', capacity: '0/32', sessions: []},
-            sessions: {total: 0, connected: 0, observation: 'verified'},
-            auto_connect: true,
-        },
     });
     check(m100.summary.includes('5-hour limit reached'), `R11-10: 100% banner shows limit reached: ${m100.summary}`);
     eq(paceText({label: '5-hour', pct: 100, resets_at: nowT + 3600}, p999), null, 'R11-10: 100% suppresses pace projection');
@@ -1533,12 +1028,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         account: idOnlyAcc,
         usage: {account_id: 'acct_id_only_01', windows: [{label: 'Weekly', pct: 15}]},
         tokens: {account_id: 'acct_id_only_01', today: 100, last_7_days: 700, lifetime: 5000},
-        workers: {
-            service: {running: true, observation: 'verified', relay: {status: 'connected', observation: 'verified'}},
-            watchdog: {timer_active: true, observation: 'verified'},
-            ssh: {active: true, observation: 'verified'},
-            stray_servers: 0,
-        },
     });
     eq(idOnlyMatched.usage.windows.length, 1, 'R8-03: matching usage.account_id accepted on ID-only Codex account');
     check(idOnlyMatched.tokens !== null, 'R8-03: matching tokens.account_id accepted on ID-only Codex account');
@@ -1551,338 +1040,6 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
 }
 
 {
-    // R4-04: Active Connected + observation=unverified NEVER renders "Remote access healthy" across all 3 providers.
-    const mClaudeUnvConn = buildModel('claude', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            server: {service_active: true, state: 'Connected', observation: 'unverified', capacity: '0/32', sessions: []},
-            sessions: {total: 0, connected: 0},
-            auto_connect: true,
-        },
-    });
-    eq(mClaudeUnvConn.remote.rows[0].level, 'warn', 'R4-04: Claude Connected+unverified is warn');
-    eq(mClaudeUnvConn.remote.rows[0].chip, 'Unknown', 'R4-04: Claude Connected+unverified chip is Unknown');
-    check(mClaudeUnvConn.summary !== 'Remote access healthy', `R4-04: Claude Connected+unverified not healthy: ${mClaudeUnvConn.summary}`);
-
-    const mGeminiUnvConn = buildModel('gemini', {
-        account: {logged_in: true, email: 'a@example.com'},
-        usage: {plan: 'pro', windows: [{label: '5-hour · Gemini', pct: 10}]},
-        workers: {
-            daemon: {service_active: true, state: 'Connected', observation: 'unverified', instance_name: 'devbox'},
-            sessions: {total: 0, connected: 0},
-        },
-    });
-    eq(mGeminiUnvConn.remote.rows[0].level, 'warn', 'R4-04: Gemini Connected+unverified is warn');
-    eq(mGeminiUnvConn.remote.rows[0].chip, 'Unknown', 'R4-04: Gemini Connected+unverified chip is Unknown');
-    check(mGeminiUnvConn.summary !== 'Remote access healthy', `R4-04: Gemini Connected+unverified not healthy: ${mGeminiUnvConn.summary}`);
-
-    const mCodexUnvSvc = buildModel('codex', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            service: {running: true, observation: 'unverified', relay: {status: 'connected'}},
-            watchdog: {timer_active: true},
-            ssh: {active: true},
-            stray_servers: 0,
-        },
-    });
-    eq(mCodexUnvSvc.remote.rows[0].chip, 'Unknown', 'R4-04: Codex running+unverified service is Unknown');
-    check(mCodexUnvSvc.summary !== 'Remote access healthy', 'R4-04: Codex running+unverified service not healthy');
-
-    const mCodexUnvRelay = buildModel('codex', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            service: {running: true, relay: {status: 'connected', observation: 'unverified'}},
-            watchdog: {timer_active: true},
-            ssh: {active: true},
-            stray_servers: 0,
-        },
-    });
-    eq(mCodexUnvRelay.remote.rows[0].chip, 'Unknown', 'R4-04: Codex connected+unverified relay is Unknown');
-    check(mCodexUnvRelay.summary !== 'Remote access healthy', 'R4-04: Codex connected+unverified relay not healthy');
-
-    // R4-04: Missing service booleans NEVER emit Start/Turn on actions.
-    const cwMissingBool = claudeWorkers({server: {}, sessions: {}, auto_connect: true});
-    eq(cwMissingBool.rows[0].chip, 'Unknown', 'R4-04: missing Claude service_active is Unknown');
-    eq(cwMissingBool.rows[0].action, undefined, 'R4-04: missing Claude service_active offers no Start');
-
-    const xwMissingBool = codexWorkers({service: {}, watchdog: {}, ssh: {}, stray_servers: 0});
-    eq(xwMissingBool.rows[0].chip, 'Unknown', 'R4-04: missing Codex running is Unknown');
-    eq(xwMissingBool.rows[0].action, undefined, 'R4-04: missing Codex running offers no Start');
-    eq(xwMissingBool.rows[1].chip, 'Unknown', 'R4-04: missing Codex timer_active is Unknown');
-    eq(xwMissingBool.rows[1].action, undefined, 'R4-04: missing Codex timer_active offers no Turn on');
-    eq(xwMissingBool.rows[2].chip, 'Unknown', 'R4-04: missing Codex ssh.active is Unknown');
-
-    const gwMissingBool = geminiWorkers({daemon: {}, sessions: {}});
-    eq(gwMissingBool.rows[0].chip, 'Unknown', 'R4-04: missing Gemini service_active is Unknown');
-    eq(gwMissingBool.rows[0].action, undefined, 'R4-04: missing Gemini service_active offers no Start');
-
-    // R4-04: Transitional systemd states (activating/deactivating/reloading) stay calm without Start buttons.
-    const mClaudeActivating = buildModel('claude', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'pro'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        workers: {
-            server: {service_active: false, service_state: 'activating', state: null, sessions: []},
-            sessions: {total: 0, connected: 0},
-            auto_connect: true,
-        },
-    });
-    eq(mClaudeActivating.remote.rows[0].level, 'idle', 'R4-04: Claude activating is calm idle');
-    eq(mClaudeActivating.remote.rows[0].chip, 'Starting…', 'R4-04: Claude activating chip is Starting…');
-    eq(mClaudeActivating.remote.rows[0].action, undefined, 'R4-04: Claude activating offers no Start button');
-    eq(mClaudeActivating.summary, 'Checking remote access…', 'R4-04: Claude activating banner is Checking remote access…');
-
-    const xwTrans = codexWorkers({
-        service: {running: false, service_state: 'deactivating'},
-        watchdog: {timer_active: false, service_state: 'reloading'},
-        ssh: {active: false, service_state: 'activating'},
-        stray_servers: 0,
-    });
-    eq(xwTrans.rows[0].chip, 'Stopping…', 'R4-04: Codex deactivating shows Stopping…');
-    eq(xwTrans.rows[0].action, undefined, 'R4-04: Codex deactivating offers no Start');
-    eq(xwTrans.rows[1].chip, 'Reloading…', 'R4-04: Codex watchdog reloading shows Reloading…');
-    eq(xwTrans.rows[1].action, undefined, 'R4-04: Codex watchdog reloading offers no Turn on');
-    eq(xwTrans.rows[2].chip, 'Starting…', 'R4-04: Codex SSH activating shows Starting…');
-
-    const gwTrans = geminiWorkers({
-        daemon: {service_active: false, service_state: 'activating'},
-        sessions: {total: 0, connected: 0},
-    });
-    eq(gwTrans.rows[0].chip, 'Starting…', 'R4-04: Gemini activating shows Starting…');
-    eq(gwTrans.rows[0].action, undefined, 'R4-04: Gemini activating offers no Start');
-
-    // R4-05 / Neon R4-01: Real collector Claude Reconnecting/Disconnected payload separates
-    // connectivity_observation='verified' from occupancy_observation='unverified', capacity_verified=false.
-    const cwRealReconn = claudeWorkers({
-        server: {
-            service_active: true, service_state: 'active', state: 'Reconnecting',
-            capacity: '0/32', capacity_verified: false, sessions: [],
-            observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'unverified',
-        },
-        sessions: {total: 0, connected: 0},
-        auto_connect: true,
-    });
-    eq(cwRealReconn.rows[0].level, 'warn', 'R4-05: real-collector Claude Reconnecting renders warn');
-    eq(cwRealReconn.rows[0].action?.id, 'claude-restart', 'R4-05: real-collector Claude Reconnecting exposes restart action');
-    eq(cwRealReconn.rows[0].action?.label, 'Restart anyway', 'R4-05: real-collector Claude Reconnecting label is Restart anyway');
-    eq(claudeRestartConfirmFor(cwRealReconn.rows[0].action?.serverSnapshot, false),
-        'Capacity unverified · click again', 'R4-05: real-collector Claude Reconnecting STILL requires 2-step confirmation');
-
-    const cwRealDisconn = claudeWorkers({
-        server: {
-            service_active: true, service_state: 'active', state: 'Disconnected',
-            capacity: null, capacity_verified: false, sessions: [],
-            observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'unverified',
-        },
-        sessions: {total: 0, connected: 0},
-        auto_connect: true,
-    });
-    eq(cwRealDisconn.rows[0].level, 'bad', 'R4-05: real-collector Claude Disconnected renders bad');
-    eq(cwRealDisconn.rows[0].action?.label, 'Restart server', 'R4-05: real-collector Claude Disconnected label is Restart server');
-    eq(claudeRestartConfirmFor(cwRealDisconn.rows[0].action?.serverSnapshot, false),
-        'Capacity unverified · click again', 'R4-05: real-collector Claude Disconnected requires 2-step confirmation');
-
-    eq(claudeRestartConfirmFor({
-        capacity: '0/32', capacity_verified: true, observation: 'verified', occupancy_observation: 'unverified', sessions: [],
-    }, false), 'Capacity unverified · click again', 'R4-05: occupancy_observation=unverified overrides observation=verified');
-    eq(claudeRestartConfirmFor({
-        capacity: '0/32', capacity_verified: true, observation: 'verified', occupancy_observation: 'verified', sessions: [],
-    }, false), null, 'R4-05: verified occupancy_observation + capacity_verified=true allows 1-click');
-}
-
-{
-    // R3-04: Active Claude with null state / unverified observation NEVER offers Restart anyway.
-    const cwNullUnv = claudeWorkers({
-        server: {service_active: true, state: null, observation: 'unverified', capacity: null, sessions: []},
-        sessions: {total: 0, connected: 0},
-        auto_connect: true,
-    });
-    eq(cwNullUnv.rows[0].level, 'warn', 'R3-04: active Claude null-state/unverified is warn');
-    eq(cwNullUnv.rows[0].chip, 'Unknown', 'R3-04: active Claude null-state/unverified chip is Unknown');
-    eq(cwNullUnv.rows[0].action, undefined, 'R3-04: active Claude null-state/unverified offers NO Restart anyway');
-
-    const cwReconnUnv = claudeWorkers({
-        server: {service_active: true, state: 'Reconnecting', observation: 'unverified', capacity: '0/32', sessions: []},
-        sessions: {total: 0, connected: 0},
-        auto_connect: true,
-    });
-    eq(cwReconnUnv.rows[0].action, undefined, 'R3-04: Claude observation=unverified offers NO restart button');
-
-    // R3-04: Failed daemon connection (observation=unavailable/unverified) is NEVER misclassified as stopped service.
-    const xwFailedProbe = codexWorkers({
-        service: {running: false, observation: 'unavailable'},
-        watchdog: {timer_active: false, observation: 'unverified'},
-        ssh: {active: false, observation: 'unavailable'},
-        stray_servers: 0,
-    });
-    eq(xwFailedProbe.rows[0].chip, 'Unknown', 'R3-04: Codex failed probe is Unknown, not stopped');
-    eq(xwFailedProbe.rows[0].action, undefined, 'R3-04: Codex failed probe offers no Start service button');
-    eq(xwFailedProbe.rows[1].chip, 'Unknown', 'R3-04: Codex unverified watchdog is Unknown, not Off');
-    eq(xwFailedProbe.rows[1].action, undefined, 'R3-04: Codex unverified watchdog offers no Turn on button');
-
-    // R3-04: All-Checking Codex model aggregates as calm Checking remote access…, NEVER Remote access healthy.
-    const mChecking = buildModel('codex', {
-        account: {logged_in: true, email: 'a@example.com', plan: 'plus', type: 'chatgpt'},
-        usage: {windows: [{label: 'Weekly', pct: 10}]},
-        tokens: {today: 100, last_7_days: 700, lifetime: 5000},
-        workers: {
-            service: {running: null, observation: 'pending'},
-            watchdog: {timer_active: null, observation: 'pending'},
-            ssh: {active: null, observation: 'pending'},
-            stray_servers: 0,
-        },
-    }, new Set(['codex.service', 'codex.watchdog', 'codex.ssh']));
-    eq(mChecking.summary, 'Checking remote access…', 'R3-04: all-Checking rows produce Checking remote access… banner');
-    eq(mChecking.level, 'idle', 'R3-04: all-Checking banner level is idle (not green ok)');
-
-    // R2-CODE-1 & R2-13: Real collector-shaped Gemini Unknown/unverified payload never offers Restart anyway.
-    const gwReal = geminiWorkers({
-        daemon: {
-            service_active: true, since: 1000, state: 'Unknown', instance_name: 'devbox',
-            link: 'https://antigravity.google.com', drops_today: null, observation: 'unverified', journal_ok: true,
-        },
-        sessions: {total: 0, connected: 0},
-    });
-    eq(gwReal.rows[0].level, 'warn', 'collector Gemini Unknown/unverified is warn');
-    eq(gwReal.rows[0].chip, 'Unknown', 'collector Gemini Unknown/unverified chip is Unknown');
-    eq(gwReal.rows[0].detail, 'Status unknown · devbox', 'collector Gemini Unknown/unverified detail has no stray ellipsis');
-    eq(gwReal.rows[0].action, undefined, 'collector Gemini Unknown/unverified offers no premature restart button');
-
-    // Legacy null-state Gemini daemon stays safe too.
-    const gw = geminiWorkers({daemon: {service_active: true, state: null, instance_name: 'devbox'}, sessions: {total: 0, connected: 0}});
-    eq(gw.rows[0].level, 'warn', 'active Gemini daemon without state is warn, not ok');
-    eq(gw.rows[0].chip, 'Unknown', 'active Gemini daemon without state shows Unknown chip');
-    eq(gw.rows[0].action, undefined, 'active Gemini daemon without state offers no restart');
-
-    // R2-CODE-2 & R2-13: Frame 1 slow systemctl observation=pending renders calm Checking… with zero buttons.
-    const cwPend = claudeWorkers({
-        server: {service_active: null, state: null, observation: 'pending', sessions: []},
-        sessions: {total: 0, connected: 0, observation: 'pending'},
-        auto_connect: true,
-    }, new Set(['claude.server', 'claude.sessions']));
-    eq(cwPend.rows[0].level, 'idle', 'pending Claude server is calm idle');
-    eq(cwPend.rows[0].chip, 'Checking…', 'pending Claude server chip is Checking…');
-    eq(cwPend.rows[0].action, undefined, 'pending Claude server offers no premature action');
-    eq(cwPend.rows[1].chip, 'Checking…', 'pending Claude sessions chip is Checking…');
-
-    const xwPend = codexWorkers({
-        service: {running: true, since: 1000, relay: null},
-        stray_servers: 0,
-        watchdog: {timer_active: null, observation: 'pending'},
-        ssh: {active: null, observation: 'pending'},
-    }, new Set(['codex.relay', 'codex.watchdog', 'codex.ssh']));
-    eq(xwPend.rows[0].level, 'idle', 'pending Codex relay is calm idle');
-    eq(xwPend.rows[0].chip, 'Checking…', 'pending Codex relay chip is Checking…');
-    eq(xwPend.rows[0].action, undefined, 'pending Codex relay offers no premature Restart service button');
-    eq(xwPend.rows[1].level, 'idle', 'pending Codex watchdog is calm idle');
-    eq(xwPend.rows[1].action, undefined, 'pending Codex watchdog offers no premature Turn on button');
-    eq(xwPend.rows[2].level, 'idle', 'pending Codex SSH is calm idle');
-
-    // Unverified/unknown Codex relay also offers no premature Restart service button.
-    const xwUnkRelay = codexWorkers({
-        service: {running: true, relay: {status: 'unknown', observation: 'unverified'}},
-        stray_servers: 0,
-        watchdog: {timer_active: true},
-        ssh: {active: true},
-    });
-    eq(xwUnkRelay.rows[0].chip, 'Unknown', 'unverified Codex relay chip is Unknown');
-    eq(xwUnkRelay.rows[0].action, undefined, 'unverified Codex relay offers no premature Restart service button');
-
-    const gwPend = geminiWorkers({
-        daemon: {service_active: null, state: null, observation: 'pending'},
-        sessions: {total: 0, connected: 0},
-    }, new Set(['gemini.daemon']));
-    eq(gwPend.rows[0].level, 'idle', 'pending Gemini daemon is calm idle');
-    eq(gwPend.rows[0].chip, 'Checking…', 'pending Gemini daemon chip is Checking…');
-    eq(gwPend.rows[0].action, undefined, 'pending Gemini daemon offers no premature action');
-
-    // Unreadable systemd disables remediation buttons across providers.
-    const cw = claudeWorkers({server: {service_active: null, state: 'unreadable'}, sessions: {total: 0, connected: 0}, auto_connect: true});
-    eq(cw.rows[0].chip, 'Unknown', 'unreadable Claude systemd shows Unknown');
-    eq(cw.rows[0].action, undefined, 'unreadable Claude systemd offers no remediation button');
-
-    const xw = codexWorkers({
-        service: {running: null}, watchdog: {timer_active: null}, ssh: {active: null}, stray_servers: 0,
-    });
-    eq(xw.rows[0].chip, 'Unknown', 'unreadable Codex service shows Unknown');
-    eq(xw.rows[0].action, undefined, 'unreadable Codex service offers no Start button');
-    eq(xw.rows[1].chip, 'Unknown', 'unreadable Codex watchdog shows Unknown');
-    eq(xw.rows[1].action, undefined, 'unreadable Codex watchdog offers no Turn on button');
-    eq(xw.rows[2].chip, 'Unknown', 'unreadable Codex SSH shows Unknown');
-}
-
-// ---------- 4. Click-time Claude occupancy confirmation (AT-SEC-4, R2-02, R3-05, R5-04) ----------
-eq(parseCapacity('0/32'), {used: 0, max: 32}, 'parseCapacity parses 0/32');
-eq(parseCapacity('2/32'), {used: 2, max: 32}, 'parseCapacity parses 2/32');
-eq(parseCapacity('Capacity: 0/32'), null, 'parseCapacity rejects unanchored string');
-eq(parseCapacity('0/abc'), null, 'parseCapacity rejects malformed max');
-eq(parseCapacity('0/0'), null, 'parseCapacity rejects 0/0');
-
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, observation: 'verified', occupancy_observation: 'verified', sessions: []}, false),
-    null, 'R5-04: fresh verified 0/32 with explicit occupancy_observation=verified allows one-click restart');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, observation: 'verified', sessions: []}, false),
-    'Capacity unverified · click again', 'R5-04: generic observation=verified with MISSING occupancy_observation requires 2-step confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, observation: 'verified', occupancy_observation: null, sessions: []}, false),
-    'Capacity unverified · click again', 'R5-04: generic observation=verified with NULL occupancy_observation requires 2-step confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, observation: 'ok', sessions: []}, false),
-    'Capacity unverified · click again', 'R5-04: observation=ok without occupancy_observation=verified requires 2-step confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', sessions: []}, false), 'Capacity unverified · click again', 'R3-05: missing capacity_verified requires confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: null, observation: 'verified', occupancy_observation: 'verified', sessions: []}, false), 'Capacity unverified · click again', 'R3-05: null capacity_verified requires confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: 'true', observation: 'verified', occupancy_observation: 'verified', sessions: []}, false), 'Capacity unverified · click again', 'R3-05: string "true" capacity_verified requires confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: false, observation: 'verified', occupancy_observation: 'verified', sessions: []}, false), 'Capacity unverified · click again', 'R3-05: false capacity_verified requires confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, occupancy_observation: 'unverified', sessions: []}, false), 'Capacity unverified · click again', 'R3-05: unverified occupancy_observation requires confirmation');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, occupancy_observation: 'verified', sessions: null}, false), 'Capacity unverified · click again', 'R3-05: non-array sessions requires confirmation');
-check(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, occupancy_observation: 'verified', sessions: []}, true) !== null, 'stale verified 0/32 requires confirmation');
-eq(claudeRestartConfirmFor({capacity: '2/32', capacity_verified: true, occupancy_observation: 'verified', sessions: []}, false), 'Ends 2 sessions · click again', 'nonzero 2/32 names sessions');
-eq(claudeRestartConfirmFor({capacity: '0/32', capacity_verified: true, occupancy_observation: 'verified', sessions: ['active-task']}, false), 'Ends 1 session · click again', 'listed session overrides 0/32');
-check(claudeRestartConfirmFor({capacity: 'malformed', capacity_verified: true, occupancy_observation: 'verified', sessions: []}, false) !== null, 'malformed capacity requires confirmation');
-check(claudeRestartConfirmFor({capacity: null, capacity_verified: true, occupancy_observation: 'verified', sessions: []}, false) !== null, 'missing capacity requires confirmation');
-
-// ---------- 5. Safe Codex controls, dedicated stop-stray helper (R3-01), Claude hint split ----------
-{
-    const xwPayload = {
-        service: {running: false, observation: 'verified', relay: {status: 'service not running', observation: 'verified'}},
-        stray_servers: 1,
-        watchdog: {timer_active: true, observation: 'verified', last_ok: false, last_message: 'failed'},
-        ssh: {active: true, observation: 'verified'},
-    };
-    // Fail-closed when dedicated codex-remote-stop-stray helper is absent (default or false).
-    const xwNoHelper = codexWorkers(xwPayload);
-    const strayNoHelper = xwNoHelper.rows.find(r => /Stray/.test(r.name));
-    eq(strayNoHelper?.action, undefined, 'R3-01: Fix now disabled when codex-remote-stop-stray helper is absent');
-    check(/install\.sh/.test(strayNoHelper?.hint ?? ''), 'R3-01: missing helper shows install.sh guidance');
-
-    const xwDown = codexWorkers(xwPayload, new Set(), {hasStopStrayHelper: true});
-    const startAct = xwDown.rows.find(r => r.name === 'Background service')?.action;
-    const fixAct = xwDown.rows.find(r => /Stray/.test(r.name))?.action;
-    const checkAct = xwDown.rows.find(r => r.name === 'Watchdog')?.action;
-
-    check(startAct.argv.includes('remote-control') && startAct.argv.includes('start'), 'Codex Start service runs non-destructive start');
-    check(!startAct.argv.includes('codex-remote-control.service'), 'Codex Start service does not invoke mutating watchdog');
-    check(fixAct.argv.some(a => a.endsWith('/codex-remote-stop-stray')) &&
-        !fixAct.argv.some(a => a.includes('codex-remote-control-watchdog')) &&
-        !fixAct.argv.includes('codex-remote-control.service'),
-        'R3-01: Codex Fix now invokes ONLY dedicated codex-remote-stop-stray helper');
-    check(typeof fixAct.confirm === 'string' && fixAct.confirm.length > 0, 'Codex Fix now requires confirmation');
-    eq(checkAct.refreshOnly, true, 'Codex Check again is pure read-only observation');
-    eq(startAct.busy, 'Starting Codex service…', 'Codex Start explicit busy text');
-    eq(fixAct.busy, 'Stopping stray Codex server…', 'Codex Fix explicit busy text');
-}
-
-{
-    const cw = claudeWorkers({
-        server: {service_active: true, state: 'Reconnecting', observation: 'verified', connectivity_observation: 'verified', capacity: '2/32', sessions: ['a', 'b']},
-        sessions: {total: 3, connected: 2, not_connected: ['api-refactor']},
-        auto_connect: false,
-    });
-    const term = cw.rows.find(r => r.name === 'Terminal sessions');
-    eq(term.detail, '2 of 3 on Remote Control', 'Terminal sessions count separated cleanly');
-    eq(term.hint, 'Type /rc in the remaining terminal.', 'Actionable /rc hint on its own wrapped line');
-    const srvAct = cw.rows.find(r => r.name === 'Phone & web sessions').action;
-    eq(srvAct.busy, 'Restarting Claude server…', 'Claude restart explicit busy text');
-    eq(srvAct.confirmKind, 'claude-restart', 'Claude restart uses click-time confirmation');
 }
 
 // ---------- 6. Rex model, explicit busy labels & confirmation policy (R6-08) ----------
@@ -1932,25 +1089,6 @@ check(claudeRestartConfirmFor({capacity: null, capacity_verified: true, occupanc
 
     const rmStopped = rexModel({installed: true, state: 'stopped', observation: 'verified', enabled: 'socket', socket_usable: true, socket_active: false});
     eq(rmStopped.actions[0].busy, 'Starting Rex…', 'Rex Start explicit busy text');
-}
-
-// ---------- 7. Structured history signatures & persisted daily totals (R2-08) ----------
-{
-    const h = serverHistory({service_active: true, since: 1000, drops_today: [{at: 2000, secs: 5}]});
-    check(Array.isArray(h.sig), 'serverHistory.sig is a structured array (no double JSON.stringify)');
-    const ch = codexHistory({running: true, since: 1000}, {events_today: {restarts: 1, relay_misses: 0, recent: []}});
-    check(Array.isArray(ch.sig), 'codexHistory.sig is a structured array (no double JSON.stringify)');
-
-    // R2-08: Persisted daily count & longest duration win over a truncated 200-item timeline array.
-    const truncated = Array.from({length: 200}, (_, idx) => ({at: 2000 + idx, secs: 5}));
-    const hFull = serverHistory({
-        service_active: true, since: 1000,
-        drops_today: truncated,
-        drops_count_today: 201,
-        longest_drop_sec_today: 420,
-    });
-    eq(hFull.count, 201, 'serverHistory prefers persisted drops_count_today (201 > 200)');
-    check(hFull.text(5000).includes('201 drops today, longest 7m'), `serverHistory renders persisted count+longest: ${hFull.text(5000)}`);
 }
 
 // ---------- 8. Formatting & pool grouping sanity ----------

@@ -16,7 +16,7 @@ import {
 } from './lib/chrome.js';
 import {ACTION_TIMEOUT_MS, ActionRunner, loadSnapshot, resolveSnapshotPath} from './lib/collector.js';
 import {
-    CLOCK_TICK_S, CODEX_STOP_STRAY_BIN, DIM, PANEL_ICON, PROVIDER_STALE_US, RECHECK_MS, REX_DIM, REX_ICON, TABS,
+    CLOCK_TICK_S, DIM, PANEL_ICON, RECHECK_MS, REX_DIM, REX_ICON, TABS,
     TAB_BY_KEY,
 } from './lib/constants.js';
 import {localMidnight, nowS} from './lib/format.js';
@@ -58,7 +58,6 @@ const AgentUsageIndicator = GObject.registerClass({
         this._fitId = 0;
         this._prewarmId = 0;
         this._rexFetchedMono = 0;
-        this._providerFetchedMono = 0;
         this._rexButtons = new Map();
         this._rexToggle = null;
         this._rexTabPill = null;
@@ -92,7 +91,6 @@ const AgentUsageIndicator = GObject.registerClass({
         this._fromDisk = false;
         this._actionBusy = null;
         this._actionMsg = null;
-        this._actionErr = null;
         this._recheckId = 0;
         this._queuedRecheck = false;
         this._snapCancel = null;
@@ -154,7 +152,6 @@ const AgentUsageIndicator = GObject.registerClass({
         if (key === this._tab || !TAB_BY_KEY[key])
             return;
         this._disarmGroup('account');
-        this._disarmGroup('provider');
         const dir = TABS.findIndex(t => t.key === key) > TABS.findIndex(t => t.key === this._tab) ? 1 : -1;
         this._tab = key;
         this._render('tab', dir);
@@ -184,6 +181,8 @@ const AgentUsageIndicator = GObject.registerClass({
     }
 
     _rexUncertain() {
+        if (this._pending.has('rex.passive'))
+            return 'checking';
         const s = this._rexSettling;
         if (!s || this._actionBusy?.startsWith('rex-'))
             return null;
@@ -198,12 +197,6 @@ const AgentUsageIndicator = GObject.registerClass({
         return this._stale || this._fromDisk || Boolean(this._lastError)
             || !this._rexFetchedMono
             || (GLib.get_monotonic_time() - this._rexFetchedMono) > REX_STALE_US;
-    }
-
-    _isProviderStale() {
-        return this._stale || this._fromDisk || Boolean(this._lastError) || this._pending.size > 0
-            || !this._providerFetchedMono
-            || (GLib.get_monotonic_time() - this._providerFetchedMono) > PROVIDER_STALE_US;
     }
 
     _setRexOpacity(opacity, animate = false) {
@@ -264,7 +257,6 @@ const AgentUsageIndicator = GObject.registerClass({
             }
             this._queuedRecheck = false;
             if (this._actionMsg && this._actionMsg.level !== 'busy') {
-                this._actionErr = null;
                 if (!this._rexSettling)
                     this._actionMsg = null;
             }
@@ -316,6 +308,8 @@ const AgentUsageIndicator = GObject.registerClass({
         for (const t of TABS) {
             const b = this._tabButtons[t.key];
             const selected = t.key === this._tab;
+            if (b.checked === selected)
+                continue;
             b.checked = selected;
             if (selected)
                 b.add_accessible_state(Atk.StateType.SELECTED);
@@ -350,11 +344,7 @@ const AgentUsageIndicator = GObject.registerClass({
     _setAccent(key) {
         if (this._accent === key)
             return;
-        for (const a of [this._progress, this._footer]) {
-            if (this._accent)
-                a.remove_style_class_name(`au-${this._accent}`);
-            a.add_style_class_name(`au-${key}`);
-        }
+        this._progress.style_class = `au-progress au-${key}`;
         this._accent = key;
     }
 
@@ -443,10 +433,6 @@ const AgentUsageIndicator = GObject.registerClass({
 
     _localMidnight() {
         return localMidnight(this._nowS());
-    }
-
-    _hasStopStrayHelper() {
-        return GLib.file_test(CODEX_STOP_STRAY_BIN, GLib.FileTest.IS_EXECUTABLE);
     }
 
     _switchAccount(tab) {

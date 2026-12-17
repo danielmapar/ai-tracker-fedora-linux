@@ -451,31 +451,6 @@ pub fn with_last_good(name: &str, v: Value, ok: bool, account: Option<&AccountId
     with_last_good_in(dir.as_deref(), name, v, ok, account)
 }
 
-/// Today's cached state of one incremental journal reader: `(hit_for_today, cursor, state)`.
-pub fn load_day_cache(name: &str, midnight: i64) -> (bool, Option<String>, Value) {
-    let p = cache_dir(&home()).and_then(|d| read_cache_json(&d, name));
-    match p {
-        Some(p) if p["day"].as_i64() == Some(midnight) => (
-            true,
-            p["cursor"].as_str().map(String::from),
-            p["state"].clone(),
-        ),
-        _ => (false, None, Value::Null),
-    }
-}
-
-pub fn save_day_cache(name: &str, midnight: i64, cursor: &Option<String>, state: Value) {
-    if let Some(d) = cache_dir(&home()) {
-        write_private(
-            &d,
-            name,
-            json!({ "day": midnight, "cursor": cursor, "state": state })
-                .to_string()
-                .as_bytes(),
-        );
-    }
-}
-
 #[cfg(test)]
 pub fn unique_test_dir(prefix: &str) -> PathBuf {
     use std::time::{SystemTime, UNIX_EPOCH};

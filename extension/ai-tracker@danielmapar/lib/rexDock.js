@@ -5,9 +5,9 @@ import Pango from 'gi://Pango';
 import St from 'gi://St';
 
 import {fmtDuration, nowS, plural} from './format.js';
-import {REX_ICON, TABS, TAB_BY_KEY} from './model.js';
+import {REX_ICON, TAB_BY_KEY} from './model.js';
 import {buildActionButton, buildCopyButton} from './sections.js';
-import {ALIGN, EASE_OUT, add, blank, hbox, label, setClass, setText, vbox, wrapped} from './widgets.js';
+import {ALIGN, EASE_OUT, add, blank, hbox, label, setText, vbox, wrapped} from './widgets.js';
 
 export function syncRexTabPill(host) {
     if (!host._rexTabPill || !host._rexModel)
@@ -25,8 +25,9 @@ export function syncRexTabPill(host) {
     }
     if (!show)
         return;
-    for (const t of TABS)
-        setClass(host._rexTabPill, `au-rex-tool-${t.key}`, t.key === host._tab);
+    const cls = 'au-rex-tool au-rex-tab-pill au-rex-tool-' + host._tab;
+    if (host._rexTabPill.style_class !== cls)
+        host._rexTabPill.style_class = cls;
     host._rexTabPillIcon.gicon = host._icons[host._tab];
     host._rexTabPillIcon.fallback_icon_name = tab.fallbackIcons[0];
     setText(host._rexTabPillCount, `${count}`);
@@ -54,7 +55,7 @@ export function renderRexDock(host, animateDrawer = false) {
     const rexBusy = host._actionBusy?.startsWith('rex-') ? host._actionBusy : null;
     const rexOp = rexBusy ?? host._rexSettling?.id ?? null;
     const uncertain = host._rexUncertain(); // null | 'checking' | 'unverified'
-    const buttonsDisabled = Boolean(host._actionBusy || host._rexSettling);
+    const buttonsDisabled = Boolean(host._actionBusy || host._rexSettling || uncertain);
     const key = JSON.stringify([m, host._rexExpanded, rexBusy, rexOp, uncertain, rexErr, buttonsDisabled]);
     if (key === host._rexKey) {
         syncRexTabPill(host);
@@ -137,7 +138,7 @@ export function renderRexDock(host, animateDrawer = false) {
         } else {
             const showDrawerPanes = m.sessions !== null && m.terminals !== null && m.terminals > m.sessions;
             const hasUp = m.since !== null || showDrawerPanes;
-            if (hasUp || m.toolEntries.length || m.updatePending) {
+            if (hasUp || m.updatePending) {
                 const meta = hbox('au-rex-meta', {x_expand: true, y_align: ALIGN.CENTER});
                 if (hasUp) {
                     const up = label('', 'au-rex-meta-text', {x_expand: true});
@@ -153,21 +154,22 @@ export function renderRexDock(host, animateDrawer = false) {
                     host._rexLive.push(renderMeta);
                     meta.add_child(up);
                 }
-                if (m.toolEntries.length) {
-                    const tools = hbox('au-rex-tools', {y_align: ALIGN.CENTER, x_expand: !hasUp});
-                    for (const t of m.toolEntries) {
-                        const pill = add(hbox(`au-rex-tool au-rex-tool-${t.key}`, {y_align: ALIGN.CENTER}),
-                            new St.Icon({gicon: host._icons[t.key], style_class: 'au-rex-tool-icon', fallback_icon_name: TAB_BY_KEY[t.key].fallbackIcons[0]}),
-                            label(`${t.count}`, 'au-rex-tool-count'));
-                        tools.add_child(pill);
-                    }
-                    meta.add_child(tools);
-                }
                 if (m.updatePending)
                     meta.add_child(label('Update ready', 'au-tag au-level-warn'));
                 drawer.add_child(meta);
             }
 
+            if (m.toolEntries.length) {
+                const tools = hbox('au-rex-tools', {y_align: ALIGN.CENTER, x_expand: true});
+                for (const t of m.toolEntries) {
+                    const pill = add(hbox(`au-rex-tool au-rex-tool-${t.key}`, {y_align: ALIGN.CENTER, x_expand: true}),
+                        new St.Icon({gicon: host._icons[t.key], style_class: 'au-rex-tool-icon', fallback_icon_name: TAB_BY_KEY[t.key].fallbackIcons[0]}),
+                        label(t.name, 'au-rex-tool-name', {x_expand: true}),
+                        label(`${t.count}`, 'au-rex-tool-count'));
+                    tools.add_child(pill);
+                }
+                drawer.add_child(tools);
+            }
             if (m.note)
                 drawer.add_child(wrapped(m.note, 'au-rex-note'));
             if (m.statusHint) {
@@ -221,7 +223,6 @@ export function renderRexDock(host, animateDrawer = false) {
                         icon: a.icon,
                         styleClass: `au-rex-btn${tone}`,
                         armNote,
-                        group: 'rex',
                         busyId: rexBusy,
                         disabled: buttonsDisabled,
                     });

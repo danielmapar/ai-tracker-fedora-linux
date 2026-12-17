@@ -243,6 +243,9 @@ export function buildLimits(host, m, tab, reason) {
         card.add_child(buildNotice('system-lock-screen-symbolic', 'Signed out', m.account.meta, 'bad'));
     } else if (u.error) {
         card.add_child(buildNotice('dialog-warning-symbolic', 'Limits unavailable', u.error, 'warn'));
+    } else if (m.account.state === 'external') {
+        card.add_child(buildNotice('dialog-information-symbolic', 'No ChatGPT subscription data',
+            apiKeyLimitsDetail(tab.key), 'idle'));
     } else if (m.account.isApiKey && !u.windows.length) {
         // R7-08 & R8-08: Collector makes no quota request for API-key auth; render provider-specific notice.
         card.add_child(buildNotice('dialog-information-symbolic', 'Limits unavailable for API keys',

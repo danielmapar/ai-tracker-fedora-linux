@@ -81,7 +81,7 @@ export default class DemoExtension extends Extension {
         const x = Math.max(0, Math.floor(mx) - 28);
         const region = {x, y: 0, w: Math.min(sw - x, Math.ceil(mw) + 56), h: global.stage.height};
 
-        const seat = Clutter.get_default_backend().get_default_seat();
+        const seat = global.stage.get_context().get_backend().get_default_seat();
         const ptr = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
         const t0 = now();
         const cursor = [];
@@ -135,22 +135,17 @@ export default class DemoExtension extends Extension {
         await sleep(150);
         await click();
         await sleep(2300);
-        // 3. Refresh into a problem: the phone link dropped and a stray server blocks it.
-        setScenario('demo-problem', 0.35);
-        await moveTo(center(ind._refreshButton), 700);
-        await sleep(150);
+        // 3. Refresh with Rex available and expand the dock.
+        setScenario('rex-running', 0.15);
+        await moveTo(center(ind._refreshButton), 650);
         await click();
-        await sleep(2100);
-        // 4. One click fixes it; the widget re-checks by itself 2.5 s later.
-        setScenario('demo-healthy', 0.3);
-        const fix = findButton(ind.menu.actor, /Fix now/);
-        if (fix) {
-            await moveTo(center(fix), 750);
-            await sleep(250);
+        await sleep(1100);
+        const toggle = ind._rexToggle;
+        if (toggle) {
+            await moveTo(center(toggle), 600);
             await click();
         }
-        await sleep(4400);
-        // 5. Back to Claude, then close.
+        await sleep(2100);
         await moveTo(center(ind._tabButtons.claude), 750);
         await sleep(150);
         await click();
@@ -164,8 +159,8 @@ export default class DemoExtension extends Extension {
         await recorder;
         write(`${OUT}/frames.txt`, frames.join('\n') + '\n');
         write(`${OUT}/cursor.txt`, cursor.join('\n') + '\n');
-        log('frames', frames.length, 'fix button found', fix !== null, 'overview visible', Main.overview.visible);
-        write(`${OUT}/DONE`, fix ? 'ok' : 'no Fix now button');
+        log('frames', frames.length, 'Rex expanded', ind._rexExpanded, 'overview visible', Main.overview.visible);
+        write(`${OUT}/DONE`, toggle ? 'ok' : 'missing Rex dock');
     }
 
     disable() {}

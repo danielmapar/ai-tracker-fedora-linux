@@ -6,20 +6,16 @@ import GLib from 'gi://GLib';
 import {
     accountIdentity, accountMatches, accountModel, apiKeyLimitsDetail, isVerifiedPostSwitchAccount,
 } from './accountModel.js';
-import {RANK, pctLevel, worst} from './constants.js';
+import {pctLevel} from './constants.js';
 import {
     clamp, clip, fmtCount, fmtDuration, fmtTokens, localMidnight, nowS, num,
     parseCollectionDay, planName, redactText, sanitizeLabel,
 } from './format.js';
-import {claudeWorkers, codexWorkers, geminiWorkers} from './workersModel.js';
 
 export * from './constants.js';
 export {
     accountIdentity, accountMatches, accountModel, apiKeyLimitsDetail, isVerifiedPostSwitchAccount,
 };
-export {
-    claudeRestartConfirmFor, claudeWorkers, codexHistory, codexWorkers, geminiWorkers, parseCapacity, serverHistory,
-} from './workersModel.js';
 
 // R13-10 & R14-07: Deterministic rendered quota-window cap per provider (independent of frame byte size).
 // Reserves ONLY genuine base primary labels (max 1 per exact label), fills remaining slots by highest
@@ -321,7 +317,7 @@ export function buildModel(key, d, pending = new Set(), unfinished = new Set(), 
         : account.identityInvalid
             ? {invalid: true}
             : (account.loggedIn ? {accountId: account.accountId ?? null, email: account.accountEmail ?? null} : null);
-    const allowStale = account.loggedIn && !account.isApiKey && !account.identityInvalid;
+    const allowStale = account.state === 'signed_in' && !account.identityInvalid;
     // Never derive plan from pending, API-key, invalid-identity, or mismatched-account usage data.
     if (allowStale && !account.plan && !accountPending && !usagePending) {
         const u = d.usage;
@@ -342,17 +338,6 @@ export function buildModel(key, d, pending = new Set(), unfinished = new Set(), 
         opts?.snapshotDay ?? null,
         opts?.midnight ?? localMidnight(),
     );
-    const w = d.workers && typeof d.workers === 'object' ? d.workers : null;
-    const workerOpts = opts ? {...opts, unfinished} : {unfinished};
-    const remote = w
-        ? {
-            ...(key === 'claude' ? claudeWorkers(w, pending)
-                : key === 'codex' ? codexWorkers(w, pending, workerOpts)
-                : geminiWorkers(w, pending)),
-            unavailable: false,
-        }
-        : {rows: [], link: null, linkLabel: null, unavailable: true};
-
     let usageIssue = null;
     if (account.loading) {
         usageIssue = null;
@@ -385,27 +370,12 @@ export function buildModel(key, d, pending = new Set(), unfinished = new Set(), 
         }
     }
 
-    const remoteIssues = remote.rows.filter(r => RANK[r.level] > 0);
-    const remotePending = remote.rows.some(r => r.pending === true);
-    let remoteText;
-    if (remote.unavailable)
-        remoteText = 'Remote access status unknown';
-    else if (remoteIssues.length === 1)
-        remoteText = remoteIssues[0].issue ?? '1 remote-access issue';
-    else if (remoteIssues.length > 1)
-        remoteText = `${remoteIssues.length} remote issues`;
-    else if (remotePending)
-        remoteText = 'Checking remote access…';
-    else
-        remoteText = 'Remote access healthy';
-
-    let level = worst([
-        usageIssue?.level ?? 'ok',
-        remote.unavailable ? 'warn' : 'ok',
-        ...remote.rows.map(r => r.level),
-    ]);
-    if (level === 'ok' && remotePending && !usageIssue)
-        level = 'idle';
-    const summary = [usageIssue?.text, remoteText].filter(Boolean).join(' · ');
-    return {key, account, usage, tokens, remote, level, summary, tokensPending};
+    const checking = account.loading || usagePending;
+    const level = usageIssue?.level ?? (checking ? 'idle' : 'ok');
+    const top = usage.worstWindow;
+    const summary = usageIssue?.text ?? (checking ? 'Checking usage…'
+        : usage.off ? 'Live limits off'
+        : top ? [top.label, 'at', displayPct(top.pct) + '%'].join(' ')
+        : 'No active limits reported');
+    return {key, account, usage, tokens, level, summary, tokensPending};
 }

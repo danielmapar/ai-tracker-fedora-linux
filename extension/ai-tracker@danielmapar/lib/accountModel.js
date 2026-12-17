@@ -19,6 +19,10 @@ export function apiKeyLimitsDetail(key) {
     return API_KEY_LIMITS_DETAILS[key] ?? 'Quota windows are only reported for account logins.';
 }
 
+function isExternalCodexAccount(type) {
+    return type === 'amazonBedrock' || type === 'gcp';
+}
+
 function isApiKeyMethod(method) {
     return sanitizeLabel(method ?? '', 64).toLowerCase().replace(/[\s_-]/g, '') === 'apikey';
 }
@@ -139,7 +143,7 @@ export function isVerifiedPostSwitchAccount(acc) {
     if (acc.observation !== 'verified')
         return false;
     if (acc.logged_in === true) {
-        if (isApiKeyMethod(acc.auth_method ?? acc.type))
+        if (isApiKeyMethod(acc.auth_method ?? acc.type) || isExternalCodexAccount(acc.type))
             return true;
         return accountIdentity(acc) !== null;
     }
@@ -169,6 +173,13 @@ export function accountModel(key, acc, isPending = false) {
         const rawMethod = key === 'codex' ? acc.type : acc.auth_method;
         const apiKey = isApiKeyMethod(rawMethod);
         const method = authLabel(rawMethod);
+        if (key === 'codex' && isExternalCodexAccount(rawMethod)) {
+            return {
+                state: 'external', loggedIn: true, loading: false, unavailable: false,
+                isApiKey: false, identityInvalid: false, canSwitch: false, identity: null,
+                title: method, plan: null, meta: 'External credentials',
+            };
+        }
         const email = acc.email ? sanitizeLabel(acc.email, 120) : null;
         // Neon R15-01, Astra R15-10 & R16-04: Compare normalized org against email separately, then redact
         // the UNCOLLAPSED, UNCLIPPED rawOrg BEFORE sanitizeLabel(..., 120) so multiline YAML and >120-char

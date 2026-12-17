@@ -1,5 +1,5 @@
 //! Shared non-blocking AF_UNIX client transport with `SO_PEERCRED` UID verification,
-//! single-deadline polling, and bounded WebSocket configuration (shared by Rex and Codex).
+//! single-deadline polling, and bounded WebSocket configuration for Rex.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -158,10 +158,6 @@ pub struct DeadlineStream {
 impl DeadlineStream {
     pub fn new(inner: UnixStream, deadline: Instant) -> Self {
         Self { inner, deadline }
-    }
-
-    pub fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = deadline;
     }
 }
 

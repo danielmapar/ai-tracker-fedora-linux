@@ -136,16 +136,13 @@ check "$(grep -cF "Exec=\"$T/a b&c|d/ai-tracker\"" "$T/special.desktop")" 2 "des
 check "$(python3 -I -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1]); print("ok")' "$REPO/app/io.github.danielmapar.AiTracker.svg")" ok "icon: well-formed SVG"
 
 # 14. Real ./install.sh ordinary-upgrade execution test in an isolated fake HOME (R3-01, R4-03):
-# runs the ACTUAL installer against fake shims with a pre-existing legacy watchdog + worker unit,
-# asserting codex-remote-stop-stray is installed at 0755 with exact version while legacy files are untouched.
+check "$(bash "$REPO/install.sh" --help | tail -n 1)" "Usage: ./install.sh" "installer help includes usage"
 FAKE_HOME="$T/fake-home"
 INST_BIN="$T/inst-shims"
 mkdir -p "$FAKE_HOME/.local/bin" "$FAKE_HOME/.config/systemd/user" "$INST_BIN"
-printf '#!/bin/sh\necho LEGACY_WATCHDOG_SENTINEL\n' > "$FAKE_HOME/.local/bin/codex-remote-control-watchdog"
-chmod 755 "$FAKE_HOME/.local/bin/codex-remote-control-watchdog"
-printf '[Unit]\nDescription=LEGACY_UNIT_SENTINEL\n' > "$FAKE_HOME/.config/systemd/user/codex-remote-control.service"
-legacy_wd_sha=$(sha256sum "$FAKE_HOME/.local/bin/codex-remote-control-watchdog" | awk '{print $1}')
-legacy_unit_sha=$(sha256sum "$FAKE_HOME/.config/systemd/user/codex-remote-control.service" | awk '{print $1}')
+lib="$FAKE_HOME/.local/share/gnome-shell/extensions/ai-tracker@danielmapar/lib"
+mkdir -p "$lib"
+touch "$lib/obsolete.js"
 
 cat > "$INST_BIN/cargo" <<'EOF'
 #!/bin/sh
@@ -170,14 +167,9 @@ HOME="$FAKE_HOME" XDG_DATA_HOME="$FAKE_HOME/.local/share" XDG_CONFIG_HOME="$FAKE
     CARGO="$INST_BIN/cargo" REAL_CARGO="$REAL_CARGO" REPO_FOR_SHIM="$REPO" \
     PATH="$INST_BIN:/usr/bin:/bin" bash "$REPO/install.sh" > "$T/install.out" 2>&1 || inst_rc=$?
 check "$inst_rc" 0 "real install.sh: ordinary upgrade exits 0 in isolated fake HOME"
-check "$(stat -c %a "$FAKE_HOME/.local/bin/codex-remote-stop-stray" 2>/dev/null || echo missing)" "755" \
-    "real install.sh: installs codex-remote-stop-stray with mode 0755"
-check "$("$FAKE_HOME/.local/bin/codex-remote-stop-stray" --version 2>/dev/null || echo err)" \
-    "codex-remote-stop-stray 1" "real install.sh: codex-remote-stop-stray --version matches"
-check "$(sha256sum "$FAKE_HOME/.local/bin/codex-remote-control-watchdog" | awk '{print $1}')" \
-    "$legacy_wd_sha" "real install.sh: legacy watchdog byte-identical"
-check "$(sha256sum "$FAKE_HOME/.config/systemd/user/codex-remote-control.service" | awk '{print $1}')" \
-    "$legacy_unit_sha" "real install.sh: existing worker systemd unit untouched"
+check "$(ls -1 "$FAKE_HOME/.local/bin" | sort | xargs)" "agent-usage ai-tracker" "installer deploys only the collector and launcher"
+check "$(ls -A "$FAKE_HOME/.config/systemd/user")" "" "installer leaves user units untouched"
+check "$([ ! -e "$lib/obsolete.js" ] && echo ok)" ok "installer retires obsolete JS modules"
 check "$(desktop-file-validate "$FAKE_HOME/.local/share/applications/io.github.danielmapar.AiTracker.desktop" 2>&1)" \
     "" "real install.sh: installed desktop entry valid"
 ui_cur=$(cat "$FAKE_HOME/.local/share/gnome-shell/extensions/ai-tracker@danielmapar/ui-current" 2>/dev/null || true)

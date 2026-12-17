@@ -2,10 +2,10 @@
 
 import GLib from 'gi://GLib';
 
-import {DIM, REMOTE_PARTS, SECTIONS, TABS} from './constants.js';
+import {DIM, SECTIONS, TABS} from './constants.js';
 import {clamp} from './format.js';
 import {
-    buildAccount, buildBanner, buildFatal, buildLimits, buildNotice, buildRemote, buildSkeleton, buildTokens,
+    buildAccount, buildBanner, buildFatal, buildLimits, buildNotice, buildSkeleton, buildTokens,
 } from './sections.js';
 import {EASE_OUT, vbox} from './widgets.js';
 
@@ -66,7 +66,7 @@ function sectionKey(host, name, tab, m) {
     const loading = parts => parts.filter(p => host._pending.has(p));
     switch (name) {
     case 'banner':
-        return JSON.stringify([m.level, m.summary, m.remote.rows.map(r => r.level)]);
+        return JSON.stringify([m.level, m.summary]);
     case 'account':
         return JSON.stringify([m.account, loading([`${tab.key}.account`])]);
     case 'limits':
@@ -76,15 +76,6 @@ function sectionKey(host, name, tab, m) {
         ]);
     case 'tokens':
         return JSON.stringify([m.tokens, host._renderedDay, loading([`${tab.key}.tokens`])]);
-    default: {
-        const hasAction = m.remote.rows.some(r => Boolean(r.action));
-        const relevantErr = hasAction && host._actionErr &&
-            m.remote.rows.some(r => r.action?.id === host._actionErr.id) ? host._actionErr : null;
-        return JSON.stringify([
-            m.remote, loading(REMOTE_PARTS[tab.key] ?? []),
-            hasAction ? host._actionBusy : null, relevantErr,
-        ]);
-    }
     }
 }
 
@@ -101,13 +92,11 @@ function buildSectionActor(host, name, tab, m, reason) {
     }
     case 'tokens':
         return buildTokens(host, m);
-    default:
-        return buildRemote(host, m);
     }
 }
 
 function pageStateSig(host) {
-    return `${host._dataGen}|${host._pending.size}|${host._actionBusy ?? ''}|${host._actionErr?.id ?? ''}:${host._actionErr?.text ?? ''}`;
+    return `${host._dataGen}|${host._pending.size}`;
 }
 
 export function renderPage(host, tab, reason, built, show = true) {

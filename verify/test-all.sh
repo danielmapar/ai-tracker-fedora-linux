@@ -9,14 +9,13 @@
 #   6. UI WCAG AA contrast             (verify/contrast-check.py — normal, nested & dimmed surfaces)
 #   7. UI JS lint                      (verify/lint-js.mjs — SpiderMonkey AST, size cap, CSS shadow)
 #   8. UI GJS unit tests               (verify/unit/ui_unit.mjs)
-#   9. shellcheck (when installed)     (install.sh, app, watchdog, verify scripts)
+#   9. shellcheck (when installed)     (install.sh, app, verify scripts)
 #  10. collector end-to-end            (real binary, fake HOME / systemd / journal / Codex & Rex)
-#  11. Codex watchdog                  (fake Codex, fake databases, stand-in service)
-#  12. AI Tracker app                  (open / quit script, installer upgrade check, fake GNOME Shell D-Bus)
-#  13. widget end-to-end               (real GNOME Shell, headless; AU_REQUIRE_CONTRACT=1 + manifest)
-#  14. Short display (768p)            (1366x768 verifying Rex, Layout, Keyboard & scrollbar clearance)
-#  15. 2x HiDPI (2560x1536 @ 2x)       (2x scale verifying Rex, Layout, Keyboard & visible-paint p95)
-#  16. widget visual walk-through      (screenshots of every state, verify/out/, zero St-WARNING)
+#  11. AI Tracker app                  (open / quit script, installer upgrade check, fake GNOME Shell D-Bus)
+#  12. widget end-to-end               (real GNOME Shell, headless; AU_REQUIRE_CONTRACT=1 + manifest)
+#  13. Short display (768p)            (1366x768 verifying Rex, Layout, Keyboard & scrollbar clearance)
+#  14. 2x HiDPI (2560x1536 @ 2x)       (2x scale verifying Rex, Layout, Keyboard & visible-paint p95)
+#  15. widget visual walk-through      (screenshots of every state, verify/out/, zero St-WARNING)
 set -u
 V=$(cd "$(dirname "$0")" && pwd)
 R=$(dirname "$V")
@@ -40,10 +39,9 @@ step "UI WCAG AA contrast" python3 -I "$V/contrast-check.py"
 step "UI JS lint" gjs -m "$V/lint-js.mjs" --self-test
 step "UI GJS unit tests" gjs -m "$V/unit/ui_unit.mjs"
 if command -v shellcheck >/dev/null 2>&1; then
-    step "shellcheck" shellcheck "$R/install.sh" "$R/app/ai-tracker" "$R/remote-workers/codex-remote-control-watchdog" "$R/remote-workers/codex-remote-stop-stray" "$V/run.sh" "$V/e2e.sh" "$V/test-all.sh" "$V/app-test.sh"
+    step "shellcheck" shellcheck "$R/install.sh" "$R/app/ai-tracker" "$V/run.sh" "$V/e2e.sh" "$V/test-all.sh" "$V/app-test.sh"
 fi
 step "collector end-to-end" python3 -I "$V/e2e/collector_e2e.py" --out "$EXTRA"
-step "Codex watchdog" bash "$V/watchdog-test.sh"
 step "AI Tracker app" bash "$V/app-test.sh"
 step "widget end-to-end" env AU_PROFILE=full AU_REQUIRE_CONTRACT=1 sh "$V/e2e.sh" "$EXTRA"
 step "Short display (768p)" env AU_PROFILE=768p AU_MONITOR=1366x768 AU_E2E_ONLY='^Rex|^Layout|^Keyboard' AU_OUT_DIR="$V/out-e2e/768p" sh "$V/e2e.sh" "$EXTRA"
@@ -69,12 +67,12 @@ visual() {
 import glob, os, sys
 from PIL import Image
 out = sys.argv[1]
-# R6-11: Exact required 68-file walkthrough manifest (matches verify/harness-extension.js).
+# R6-11: Exact required file walkthrough manifest (matches verify/harness-extension.js).
 REQUIRED_WALKTHROUGH_PNGS = (
     "00-panel-from-disk.png", "01-open-instant.png",
     "02-stream-frame1-claude.png", "03-stream-frame2-claude.png",
     "04-stream-frame2-codex.png", "05-stream-done-codex.png",
-    "06-history-claude.png",
+    "06-stream-done-claude.png",
     "07-healthy-claude.png", "07-healthy-codex.png", "07-healthy-gemini.png",
     "08-stale-updating.png", "09-two-claude.png",
     "10-heavy-claude.png", "10-heavy-codex.png", "10-heavy-gemini.png", "10-panel-badge.png",
@@ -82,12 +80,9 @@ REQUIRED_WALKTHROUGH_PNGS = (
     "12-apierror-claude.png", "12-apierror-codex.png", "12-apierror-gemini.png",
     "13-many-claude.png", "13-many-codex.png", "13-many-gemini.png",
     "14-partial-claude.png", "14-partial-codex.png", "14-partial-gemini.png",
-    "15-history-claude.png", "15-history-codex.png", "15-history-gemini.png",
     "15b-claude-limits-off.png", "15c-codex-saved-values.png",
-    "15d-claude-ultra.png", "15e-codex-desktop-holds-link.png",
-    "16-fixes-claude.png", "17-armed.png", "18-working.png",
-    "19-done-checking.png", "20-rechecked.png", "21-fixes-codex.png",
-    "22-fix-failed.png", "23-copied.png", "24-died-midway.png", "25-refresh-failed.png",
+    "15d-claude-ultra.png",
+    "24-died-midway.png", "25-refresh-failed.png",
     "26-firstever-claude.png", "27-firstever-codex.png", "27b-firstever-gemini.png",
     "28-firstever-done-gemini.png", "29-skeleton.png",
     "30-fatal-garbage.png", "31-fatal-missing.png", "32-recovered.png",

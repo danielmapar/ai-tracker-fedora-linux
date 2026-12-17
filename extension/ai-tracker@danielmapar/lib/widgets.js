@@ -1,4 +1,4 @@
-// Custom Cairo widgets (AuRing, AuBar, AuTimeline, AuProgress) and St/Clutter actor helpers.
+// Custom Cairo widgets (AuRing, AuBar, AuProgress) and St/Clutter actor helpers.
 
 import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
@@ -8,7 +8,7 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 
-import {clamp, localMidnight, nowS} from './format.js';
+import {clamp} from './format.js';
 import {LEVELS} from './constants.js';
 
 // Unique GType names per module instance so in-place hot-reload never hits GType collisions.
@@ -233,75 +233,6 @@ export const AuBar = GObject.registerClass({
             cr.setSource(g);
             pillPath(cr, 0, 0, fw, h);
             cr.fill();
-        }
-        cr.$dispose();
-    }
-});
-
-// Today's worker timeline (midnight -> now) with accent uptime bar and incident markers.
-export const AuTimeline = GObject.registerClass({
-    GTypeName: `AgentUsageTimeline_${UID}`,
-}, class AuTimeline extends St.DrawingArea {
-    _init({start = 0, up = null, marks = [], ...params} = {}) {
-        super._init(params);
-        this._start = start;
-        this._up = up;
-        this._marks = marks;
-        this._end = nowS();
-    }
-
-    tick(now = nowS()) {
-        this._start = localMidnight(now);
-        this._end = now;
-        this.queue_repaint();
-    }
-
-    vfunc_repaint() {
-        const cr = this.get_context();
-        const [w, h] = this.get_surface_size();
-        if (w <= 0 || h <= 0) {
-            cr.$dispose();
-            return;
-        }
-        const node = this.get_theme_node();
-        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
-        const span = Math.max(1, this._end - this._start);
-        const r = 3 * scale;
-        const usable = Math.max(1, w - 2 * r);
-        const xOf = t => r + clamp((t - this._start) / span, 0, 1) * usable;
-        const th = Math.max(2, Math.round(3 * scale));
-        const y = (h - th) / 2;
-
-        cr.setSourceRGBA(...themeColor(node, '-au-ring-track', [1, 1, 1, 0.1]));
-        pillPath(cr, r, y, usable, th);
-        cr.fill();
-        if (this._up !== null) {
-            const x0 = xOf(Math.max(this._up, this._start));
-            const x1 = xOf(this._end);
-            if (x1 - x0 >= 1) {
-                const c0 = themeColor(node, '-au-ring-from', [1, 1, 1, 0.6]);
-                const c1 = themeColor(node, '-au-ring-to', c0);
-                const g = new Cairo.LinearGradient(x0, 0, x1, 0);
-                g.addColorStopRGBA(0, c0[0], c0[1], c0[2], 0.55 * c0[3]);
-                g.addColorStopRGBA(1, ...c1);
-                cr.setSource(g);
-                pillPath(cr, x0, y, Math.max(th, x1 - x0), th);
-                cr.fill();
-            }
-        }
-        const edge = themeColor(node, '-au-mark-edge', [0.1, 0.1, 0.12, 1]);
-        const colors = {
-            warn: themeColor(node, '-au-mark-warn', [0.96, 0.77, 0.33, 1]),
-            bad: themeColor(node, '-au-mark-bad', [1, 0.42, 0.42, 1]),
-        };
-        for (const level of ['warn', 'bad']) {
-            for (const m of this._marks) {
-                if (m.level !== level || m.at < this._start)
-                    continue;
-                const x = xOf(m.at);
-                fillCircle(cr, x, h / 2, r + scale, edge);
-                fillCircle(cr, x, h / 2, r, colors[level]);
-            }
         }
         cr.$dispose();
     }

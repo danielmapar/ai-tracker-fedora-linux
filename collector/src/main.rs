@@ -1,6 +1,4 @@
 //! agent-usage: print one JSON snapshot of Claude, Codex and Gemini (Antigravity) account usage
-//! plus the health of the remote-access workers on this machine, then exit. Run on demand by the
-//! GNOME top-bar widget; it never runs in the background.
 //!
 //! Read-only: the collector never refreshes or rewrites login tokens and never starts, stops,
 //! or changes a service. It writes only to `$XDG_CACHE_HOME/agent-usage/` (or `~/.cache/agent-usage/`,
@@ -20,30 +18,25 @@ mod unix_socket;
 
 use cache::{cache_dir, read_cache_json, read_json, write_private};
 use claude::{
-    claude_account_cli, claude_account_direct, claude_drops, claude_live_enabled,
-    claude_server_from_entries, claude_server_from_entries_with_truncation, claude_sessions,
-    claude_usage_for_account, read_creds, read_oauth_account,
+    claude_account_cli, claude_account_direct, claude_live_enabled, claude_usage_for_account,
+    read_creds, read_oauth_account,
 };
-use codex::{classify_watchdog_message, codex_api, codex_events, relay_held_by};
-use gemini::{
-    gemini_account, gemini_daemon_from_entries, gemini_drops, gemini_live_enabled, gemini_usage,
-    load_gemini_creds,
-};
+use codex::codex_api;
+use gemini::{gemini_account, gemini_live_enabled, gemini_usage, load_gemini_creds};
 use part::{account_identity_key, ObservationState, Part};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use system::{
-    env_on, flush_trace, home, init_trace, is_offline, journal_lines_checked, journal_unit_records,
-    now, runtime_dir, scan_processes, sshd_active, today, trace, user_units, ProcScan, CLAUDE_UNIT,
-    CODEX_TIMER, CODEX_UNIT, GEMINI_UNIT, TIMEOUT,
+    env_on, flush_trace, home, init_trace, is_offline, now, scan_processes, today, trace,
+    user_units,
 };
 
 /// Single collector-start first-frame deadline for soft local probes.
-const SOFT_WAIT: Duration = Duration::from_millis(40);
+const SOFT_WAIT: Duration = Duration::from_millis(2);
 /// The last complete snapshot, for instant menu open and verified same-account Frame 1 placeholders.
 const LAST_FILE: &str = "last-snapshot.json";
 /// Shared 1 MiB serialization cap matching the GNOME extension's reader & cache limit (R2-07).
@@ -68,23 +61,6 @@ fn parse_cli(args: &[String]) -> CliOpts {
         version,
         stream,
         pretty,
-    }
-}
-
-fn trim_array_tail(v: &mut Value, keep: usize) {
-    if let Some(a) = v.as_array_mut() {
-        if a.len() > keep {
-            let drain = a.len() - keep;
-            a.drain(0..drain);
-        }
-    }
-}
-
-fn trim_array_head(v: &mut Value, keep: usize) {
-    if let Some(a) = v.as_array_mut() {
-        if a.len() > keep {
-            a.truncate(keep);
-        }
     }
 }
 
@@ -246,35 +222,7 @@ pub fn serialize_bounded(v: &mut Value, pretty: bool, max_bytes: usize) -> Strin
         return s;
     }
 
-    // Stage 1: trim optional detail lists while preserving aggregate counts & summaries.
-    for (sessions_cap, drops_cap, events_cap) in [(16usize, 20usize, 10usize), (0, 0, 0)] {
-        trim_array_head(
-            &mut v["claude"]["workers"]["server"]["sessions"],
-            sessions_cap,
-        );
-        trim_array_head(
-            &mut v["claude"]["workers"]["sessions"]["not_connected"],
-            sessions_cap,
-        );
-        trim_array_tail(
-            &mut v["claude"]["workers"]["server"]["drops_today"],
-            drops_cap,
-        );
-        trim_array_tail(
-            &mut v["gemini"]["workers"]["daemon"]["drops_today"],
-            drops_cap,
-        );
-        trim_array_tail(
-            &mut v["codex"]["workers"]["watchdog"]["events_today"]["recent"],
-            events_cap,
-        );
-        let s = serialize_json(v, false);
-        if s.len() <= max_bytes {
-            return s;
-        }
-    }
-
-    // Stage 2: drop nested stale payloads and apply utilization-aware 16-window cap (R16-08).
+    // Stage 1: drop nested stale payloads and apply utilization-aware 16-window cap (R16-08).
     for path in [
         ("claude", "usage"),
         ("codex", "usage"),
@@ -291,7 +239,7 @@ pub fn serialize_bounded(v: &mut Value, pretty: bool, max_bytes: usize) -> Strin
         return s;
     }
 
-    // Stage 3: apply utilization-aware window capping BEFORE clamping arbitrary strings/arrays so
+    // Stage 2: apply utilization-aware window capping BEFORE clamping arbitrary strings/arrays so
     // quota warning metadata (`omitted_windows`, `omitted_max_pct`, `highest_pct`) is accumulated (R16-08).
     for (max_str, max_arr) in [(256usize, 16usize), (64, 4)] {
         cap_provider_windows_to_limit(v, max_arr);
@@ -432,11 +380,6 @@ fn main() {
         claude_oauth_acct.as_ref(),
     );
     let need_claude_cli = claude_acct_direct.is_none();
-    let auto = settings
-        .as_ref()
-        .and_then(|v| v["remoteControlAtStartup"].as_bool())
-        .unwrap_or(false);
-    let relay_held = relay_held_by(&runtime_dir(), now());
 
     let (h_ref, creds_ref, date_ref, gset_ref, oauth_ref, last_snap_ref) = (
         h.as_path(),
@@ -448,53 +391,24 @@ fn main() {
     );
 
     let (tx, rx) = mpsc::channel::<(Part, Value)>();
-    let procs_gate: Arc<(Mutex<Option<Arc<ProcScan>>>, Condvar)> =
-        Arc::new((Mutex::new(None), Condvar::new()));
-
     let mut out = thread::scope(|s| {
-        // 1) Spawn EVERY blocking or slow probe immediately from t0 so nothing stalls Frame 1 (R2-06).
-        // Process scan + Claude session discovery run completely off the main thread!
+        // Only Rex needs systemd and process discovery. Overlap those two reads.
+        let units = s.spawn(user_units);
         {
             let tx = tx.clone();
-            let gate = Arc::clone(&procs_gate);
             s.spawn(move || {
-                let ps = Arc::new(scan_processes());
-                trace("proc scan: done");
-                {
-                    let (lock, cv) = &*gate;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = Some(Arc::clone(&ps));
-                    }
-                    cv.notify_all();
-                }
-                let _ = tx.send((Part::CodexService, proc_scan::codex_service_from_scan(&ps)));
+                let ps = scan_processes();
+                let units = units.join().unwrap_or_default();
+                let (status, live) = rex::collect_rex_passive(&units, &ps);
                 let _ = tx.send((
-                    Part::GeminiSessions,
-                    if ps.scan_ok {
-                        json!({
-                            "total": ps.agy_total,
-                            "connected": ps.agy_connected,
-                        })
-                    } else {
-                        json!({
-                            "total": 0,
-                            "connected": 0,
-                            "observation": ObservationState::Unavailable,
-                        })
-                    },
+                    Part::RexPassive,
+                    json!({"rex":status, "has_live":live.is_some()}),
                 ));
-                let sessions = if ps.scan_ok {
-                    claude_sessions(h_ref, &ps.claude_cli_pids)
-                } else {
-                    json!({
-                        "total": 0,
-                        "connected": 0,
-                        "not_connected": [],
-                        "observation": ObservationState::Unavailable,
-                    })
-                };
-                trace("claude sessions: done");
-                let _ = tx.send((Part::ClaudeSessions, sessions));
+                trace("rex passive: done");
+                if let Some(task) = live {
+                    let _ = tx.send((Part::RexLive, rex::enrich_rex_live(status, task)));
+                    trace("rex live: done");
+                }
             });
         }
 
@@ -561,240 +475,6 @@ fn main() {
                 let _ = tx.send((Part::GeminiTokens, r.value));
             });
         }
-        {
-            let tx = tx.clone();
-            s.spawn(move || {
-                let v = claude_drops(midnight);
-                trace("claude drops: done");
-                let _ = tx.send((Part::ClaudeDrops, v));
-            });
-        }
-        {
-            let tx = tx.clone();
-            s.spawn(move || {
-                let v = codex_events(midnight);
-                trace("codex events: done");
-                let _ = tx.send((Part::CodexEvents, v));
-            });
-        }
-        {
-            let tx = tx.clone();
-            s.spawn(move || {
-                let v = gemini_drops(midnight);
-                trace("gemini drops: done");
-                let _ = tx.send((Part::GeminiDrops, v));
-            });
-        }
-        {
-            let tx = tx.clone();
-            s.spawn(move || {
-                let active = sshd_active();
-                let obs = if active.is_some() {
-                    ObservationState::Verified
-                } else {
-                    ObservationState::Unavailable
-                };
-                let _ = tx.send((
-                    Part::CodexSsh,
-                    json!({ "active": active, "observation": obs }),
-                ));
-            });
-        }
-
-        // Start systemd & codex journal immediately alongside background /proc scan.
-        let units_h = s.spawn(|| {
-            let u = user_units();
-            trace("systemctl --user show: done");
-            u
-        });
-        let jcodex_h = s.spawn(|| {
-            let l = journal_lines_checked(CODEX_UNIT, "30", TIMEOUT);
-            trace("journalctl codex: done");
-            l
-        });
-
-        // Coordinator for systemd-dependent workers: joins `units` promptly, spawns invocation-scoped
-        // Claude journal, Gemini journal, Codex watchdog, and (once procs arrive) Rex passive+live!
-        {
-            let tx = tx.clone();
-            let gate = Arc::clone(&procs_gate);
-            s.spawn(move || {
-                let units = units_h.join().unwrap_or_default();
-                let (gem_active, gem_svc_state) = units.unit_state(GEMINI_UNIT);
-                let gem_since = if gem_active == Some(true) {
-                    units.stamp(GEMINI_UNIT, "ActiveEnterTimestamp")
-                } else {
-                    None
-                };
-                let gem_inv = if gem_active == Some(true) {
-                    units.prop(GEMINI_UNIT, "InvocationID").map(str::to_string)
-                } else {
-                    None
-                };
-                let (claude_active, claude_svc_state) = units.unit_state(CLAUDE_UNIT);
-                let claude_since = if claude_active == Some(true) {
-                    units.stamp(CLAUDE_UNIT, "ActiveEnterTimestamp")
-                } else {
-                    None
-                };
-                let claude_inv = if claude_active == Some(true) {
-                    units.prop(CLAUDE_UNIT, "InvocationID").map(str::to_string)
-                } else {
-                    None
-                };
-                let (timer_active, timer_state) = units.unit_state(CODEX_TIMER);
-                let wd_last_run = units.stamp(CODEX_UNIT, "ExecMainExitTimestamp");
-                let wd_last_ok = units
-                    .prop(CODEX_UNIT, "Result")
-                    .filter(|s| !s.is_empty())
-                    .map(|v| v == "success");
-                let wd_obs = if timer_active.is_some() {
-                    ObservationState::Verified
-                } else if matches!(timer_state, "activating" | "deactivating" | "reloading") {
-                    ObservationState::Unverified
-                } else {
-                    ObservationState::Unavailable
-                };
-
-                thread::scope(|inner| {
-                    // Rex passive + live (waits for `procs_gate`, never blocking Claude/Gemini/Codex)
-                    {
-                        let tx_rex = tx.clone();
-                        let units_ref = &units;
-                        let gate_ref = &gate;
-                        inner.spawn(move || {
-                            let ps = {
-                                let (lock, cv) = &**gate_ref;
-                                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                while g.is_none() {
-                                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                                }
-                                g.clone().unwrap()
-                            };
-                            let (rex_val, rex_live_task) = rex::collect_rex_passive(units_ref, &ps);
-                            let has_live = rex_live_task.is_some();
-                            let _ = tx_rex.send((
-                                Part::RexPassive,
-                                json!({ "rex": rex_val, "has_live": has_live }),
-                            ));
-                            trace("rex passive: done");
-                            if let Some(task) = rex_live_task {
-                                let v = rex::enrich_rex_live(rex_val, task);
-                                trace("rex live: done");
-                                let _ = tx_rex.send((Part::RexLive, v));
-                            }
-                        });
-                    }
-                    {
-                        let tx_g = tx.clone();
-                        inner.spawn(move || {
-                            let daemon = if gem_active == Some(true) {
-                                let rec = journal_unit_records(
-                                    GEMINI_UNIT,
-                                    "60",
-                                    gem_inv.as_deref(),
-                                    TIMEOUT,
-                                );
-                                trace("journalctl gemini: done");
-                                match rec {
-                                    Some(out) => gemini_daemon_from_entries(
-                                        gem_active,
-                                        gem_svc_state,
-                                        gem_since,
-                                        out.invocation_scoped,
-                                        Some(&out.entries),
-                                    ),
-                                    None => gemini_daemon_from_entries(
-                                        gem_active,
-                                        gem_svc_state,
-                                        gem_since,
-                                        false,
-                                        None,
-                                    ),
-                                }
-                            } else {
-                                gemini_daemon_from_entries(
-                                    gem_active,
-                                    gem_svc_state,
-                                    None,
-                                    false,
-                                    Some(&[]),
-                                )
-                            };
-                            let _ = tx_g.send((Part::GeminiDaemon, daemon));
-                        });
-                    }
-                    {
-                        let tx_c = tx.clone();
-                        inner.spawn(move || {
-                            let server = if claude_active == Some(true) {
-                                let rec = journal_unit_records(
-                                    CLAUDE_UNIT,
-                                    claude::CLAUDE_JOURNAL_TAIL_LIMIT_STR,
-                                    claude_inv.as_deref(),
-                                    TIMEOUT,
-                                );
-                                trace("journalctl claude: done");
-                                match rec {
-                                    Some(out) => claude_server_from_entries_with_truncation(
-                                        claude_active,
-                                        claude_svc_state,
-                                        claude_since,
-                                        out.invocation_scoped,
-                                        Some(&out.entries),
-                                        out.raw_record_count >= claude::CLAUDE_JOURNAL_TAIL_LIMIT,
-                                    ),
-                                    None => claude_server_from_entries(
-                                        claude_active,
-                                        claude_svc_state,
-                                        claude_since,
-                                        false,
-                                        None,
-                                    ),
-                                }
-                            } else {
-                                claude_server_from_entries(
-                                    claude_active,
-                                    claude_svc_state,
-                                    None,
-                                    false,
-                                    Some(&[]),
-                                )
-                            };
-                            let _ = tx_c.send((Part::ClaudeServer, server));
-                        });
-                    }
-                    {
-                        let tx_w = tx.clone();
-                        inner.spawn(move || {
-                            let codex_lines = jcodex_h.join().ok().flatten();
-                            let last = codex_lines.and_then(|ls| {
-                                ls.into_iter()
-                                    .rev()
-                                    .find(|l| {
-                                        !(l.starts_with("Starting ")
-                                            || l.starts_with("Finished ")
-                                            || l.contains("Consumed ")
-                                            || l.starts_with("Stopped "))
-                                    })
-                                    .map(|l| classify_watchdog_message(&l).1)
-                            });
-                            let _ = tx_w.send((
-                                Part::CodexWatchdog,
-                                json!({
-                                    "timer_active": timer_active,
-                                    "timer_state": timer_state,
-                                    "last_run": wd_last_run,
-                                    "last_ok": wd_last_ok,
-                                    "last_message": last,
-                                    "observation": wd_obs,
-                                }),
-                            ));
-                        });
-                    }
-                });
-            });
-        }
         drop(tx);
 
         let mut out = json!({
@@ -803,79 +483,25 @@ fn main() {
                 "account": claude_acct_direct.clone().unwrap_or(Value::Null),
                 "usage": null,
                 "tokens": null,
-                "workers": {
-                    "server": {
-                        "service_active": null,
-                        "service_state": "pending",
-                        "since": null,
-                        "state": null,
-                        "capacity": null,
-                        "capacity_verified": false,
-                        "link": null,
-                        "sessions": [],
-                        "drops_today": null,
-                        "observation": ObservationState::Pending,
-                    },
-                    "sessions": { "total": 0, "connected": 0, "not_connected": [], "observation": ObservationState::Pending },
-                    "auto_connect": auto,
-                },
             },
             "codex": {
                 "account": null,
                 "usage": null,
                 "tokens": null,
-                "workers": {
-                    "service": { "running": null, "service_state": "pending", "since": null, "relay": null, "observation": ObservationState::Pending },
-                    "stray_servers": 0,
-                    "watchdog": {
-                        "timer_active": null,
-                        "last_run": null,
-                        "last_ok": null,
-                        "last_message": null,
-                        "relay_held_by": relay_held,
-                        "events_today": null,
-                        "observation": ObservationState::Pending,
-                    },
-                    "ssh": { "active": null, "observation": ObservationState::Pending },
-                },
             },
             "gemini": {
                 "account": null,
                 "usage": null,
                 "tokens": null,
-                "workers": {
-                    "daemon": {
-                        "service_active": null,
-                        "service_state": "pending",
-                        "since": null,
-                        "state": null,
-                        "instance_name": null,
-                        "link": null,
-                        "drops_today": null,
-                        "observation": ObservationState::Pending,
-                    },
-                    "sessions": { "total": 0, "connected": 0, "observation": ObservationState::Pending },
-                },
             },
             "rex": { "installed": null, "state": "unreadable", "observation": ObservationState::Pending },
         });
 
         let mut pending: Vec<Part> = vec![
-            Part::ClaudeSessions,
-            Part::CodexService,
-            Part::GeminiSessions,
-            Part::ClaudeServer,
             Part::ClaudeTokens,
-            Part::ClaudeDrops,
             Part::CodexAccount,
-            Part::CodexRelay,
-            Part::CodexWatchdog,
-            Part::CodexEvents,
-            Part::CodexSsh,
             Part::GeminiAccount,
-            Part::GeminiDaemon,
             Part::GeminiTokens,
-            Part::GeminiDrops,
             Part::RexPassive,
             Part::RexLive,
             Part::ClaudeUsage,
@@ -1026,25 +652,13 @@ mod tests {
 
     #[test]
     fn serialize_bounded_enforces_1mib_cap_and_marks_truncated() {
-        let big_sessions: Vec<String> = (0..12_000)
-            .map(|i| format!("session-{i:05}-{}", "x".repeat(120)))
+        let details: Vec<String> = (0..12_000)
+            .map(|i| format!("detail-{i:05}-{}", "x".repeat(120)))
             .collect();
         let mut snap = json!({
             "generated_at": 1_763_600_000,
             "pending": [],
-            "claude": {
-                "workers": {
-                    "server": {
-                        "sessions": big_sessions,
-                        "drops_today": [],
-                        "drops_count_today": 5,
-                        "longest_drop_sec_today": 42,
-                    },
-                    "sessions": { "total": 12_000, "connected": 0, "not_connected": [] }
-                }
-            },
-            "codex": { "workers": { "watchdog": { "events_today": { "restarts": 1, "relay_misses": 2, "recent": [] } } } },
-            "gemini": { "workers": { "daemon": { "drops_today": [] } } }
+            "claude": {"tokens":{"today_total":42,"detail":details}}
         });
         let raw_len = serde_json::to_string(&snap).unwrap().len();
         assert!(
@@ -1060,10 +674,7 @@ mod tests {
         );
         let parsed: Value = serde_json::from_str(&bounded).expect("must remain valid JSON");
         assert_eq!(parsed["truncated"], true);
-        assert_eq!(
-            parsed["claude"]["workers"]["server"]["drops_count_today"], 5,
-            "aggregate drop counts must survive detail trimming"
-        );
+        assert_eq!(parsed["claude"]["tokens"]["today_total"], 42);
     }
 
     #[test]

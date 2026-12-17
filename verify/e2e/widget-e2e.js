@@ -1,6 +1,6 @@
 // End-to-end tests of the widget (extension/ai-tracker@danielmapar/ui.js) in a real GNOME Shell 50.
 // Runs only inside verify/run.sh's sandbox (started by verify/e2e.sh): headless shell, throwaway
-// HOME, a fake collector serving made-up scenarios, and fake systemctl / systemd-run / terminals
+// HOME, a fake collector serving made-up scenarios, and fake systemctl / terminals
 // that record what they were asked to run. Nothing here signs in or out, opens a browser or
 // touches a real service.
 //
@@ -171,7 +171,6 @@ export default class E2EExtension extends Extension {
             close: () => ind().menu.close(false),
             tab: k => ind().selectTab ? ind().selectTab(k) : ind()._selectTab(k),
             model: k => ind()._models?.[k],
-            row: (k, name) => ind()._models?.[k]?.remote.rows.find(r => r.name === name),
             idle: () => waitFor(() => ind()._proc === null, 'the collector run to finish', 30000),
             // Open the menu on scenario `name` and wait until its run has finished and drawn.
             async settle() {
@@ -208,7 +207,6 @@ export default class E2EExtension extends Extension {
         c.ind._rexSettling = null;
         c.ind._rexErr = null;
         c.ind._actionMsg = null;
-        c.ind._actionErr = null;
         c.ind._switchPending?.clear();
         c.ind._nowS = () => Date.now() / 1000;
         if (c.ind._rexExpanded)
@@ -450,7 +448,7 @@ function defineTests(ext) {
     });
 
     test('Tabs', 'a tab with trouble gets a dot; a healthy one does not', async c => {
-        await c.show('fixes');
+        await c.show('heavy');
         ok(c.ind._tabDots.claude.visible && c.ind._tabDots.codex.visible && c.ind._tabDots.gemini.visible, 'dots on all troubled tabs');
         await c.show('healthy');
         ok(!c.ind._tabDots.claude.visible && !c.ind._tabDots.codex.visible && !c.ind._tabDots.gemini.visible, 'no dots when healthy');
@@ -546,7 +544,7 @@ function defineTests(ext) {
     test('Account', 'the Codex switch signs out of Codex, then signs in', async c => {
         await c.show('healthy', 'codex');
         await c.click(/^Switch…/);
-        c.expectText(/Signs out Codex on this computer \(phone access too\), then opens sign-in\./);
+        c.expectText(/Signs out Codex on this computer, then opens sign-in\./);
         await c.click(/^Confirm$/);
         await waitFor(() => exists(`${SC}/terminal-last.args`), 'a terminal');
         const a = terminalArgs();
@@ -778,297 +776,21 @@ function defineTests(ext) {
         c.expectText(/^1\.84B$/m, 'R5-09: stale last-good preserves lifetime');
     });
 
-    // ---------------- remote access: Claude ----------------
-    test('Remote · Claude', 'a connected server shows its sessions; all terminal sessions on Remote Control', async c => {
-        await c.show('healthy');
-        c.expectText(/Connected · 2\/32 sessions/);
-        c.expectText(/• Refactor auth flow/); c.expectText(/• Fix flaky tests/);
-        c.expectText(/All 2 on Remote Control/);
-        c.expectText(/Remote access healthy/);
-        eq(c.row('claude', 'Phone & web sessions').level, 'ok', 'server row');
-    });
-
-    test('Remote · Claude', 'a terminal session not on Remote Control is named, with the unwrapped /rc hint', async c => {
-        await c.show('heavy');
-        c.expectText(/2 of 3 on Remote Control/);
-        c.expectText(/Type \/rc in the remaining terminal\./);
-        c.expectText(/Not connected: api-refactor/);
-        walk(c.menu(), a => {
-            if (a instanceof St.Label && a.mapped &&
-                (a.has_style_class_name('au-row-detail') || a.has_style_class_name('au-row-hint'))) {
-                const layout = a.clutter_text.get_layout();
-                ok(!layout.is_ellipsized(), `actionable row text ellipsized: ${a.text}`);
-            }
-        });
-    });
-
-    test('Remote · Claude', 'auto-connect off is flagged', async c => {
-        await c.show(custom('autooff', 'healthy', d => { d.claude.workers.auto_connect = false; }));
-        eq(c.row('claude', 'Auto-connect').level, 'warn', 'auto-connect row');
-        c.expectText(/Auto-connect off/, 'summary names the one issue');
-    });
-
-    test('Remote · Claude', 'today\'s drops on the timeline', async c => {
-        await c.show('history');
-        c.expectText(/3 drops today, longest 14s/);
-        let marks = null;
-        walk(c.menu(), a => { if (a.mapped && Array.isArray(a._marks) && marks === null) marks = a._marks; });
-        eq(marks?.length, 3, 'dots on the Claude timeline');
-    });
-
-    test('Remote · Claude', 'a reconnecting server offers a restart that names the sessions it ends', async c => {
-        await c.show('fixes');
-        const b = await c.click(/^Restart anyway/, 'restart');
-        eq(b.label, 'Ends 2 sessions · click again', 'armed warning');
-        await sleep(300);
-        ok(!/restart claude/.test(actions()), 'ran on the first click');
-        b.emit('clicked', 1);
-        await waitFor(() => /systemctl --user restart claude-remote-control\.service/.test(actions()), 'the restart command');
-    });
-
-    test('Remote · Claude', 'a stopped server offers "Start server", one click', async c => {
-        await c.show('apierror');
-        await c.click(/^Start server/);
-        await waitFor(() => /systemctl --user start claude-remote-control\.service/.test(actions()), 'the start command');
-    });
-
-    test('Remote · Claude', '"Open environment in browser" opens the claude.ai link (and only that)', async c => {
-        await c.show('healthy');
-        const orig = Gio.AppInfo.launch_default_for_uri;
-        let opened = null;
-        Gio.AppInfo.launch_default_for_uri = uri => { opened = uri; return true; };
-        try {
-            await c.click(/Open environment in browser/);
-        } finally {
-            Gio.AppInfo.launch_default_for_uri = orig;
-        }
-        eq(opened, 'https://claude.ai/code?environment=env_EXAMPLE', 'opened link');
-    });
-
-    test('Remote · Claude', 'the copy button copies the link and preserves percent-encoded path separators (%26, %3D, %23)', async c => {
-        const encoded = 'https://claude.ai/code/env_1%26x%3D2%23frag?environment=env_OK';
-        await c.show(custom('encoded-link', 'healthy', d => { d.claude.workers.server.link = encoded; }));
-        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, 'before');
-        await c.click(/Copy link/);
-        eq(await clipboardText(), encoded, 'clipboard preserves %26/%3D/%23 verbatim');
-
-        const orig = Gio.AppInfo.launch_default_for_uri;
-        let opened = null;
-        Gio.AppInfo.launch_default_for_uri = uri => { opened = uri; return true; };
-        try {
-            await c.click(/Open environment in browser/);
-        } finally {
-            Gio.AppInfo.launch_default_for_uri = orig;
-        }
-        eq(opened, encoded, 'browser launch preserves %26/%3D/%23 verbatim');
-    });
-
-    test('Remote · Claude', 'untrusted, userinfo, non-443 port, or wrong-path links are never offered', async c => {
-        for (const bad of [
-            'https://evil.example/code?environment=x',
-            'https://attacker.com@claude.ai/code?environment=x',
-            'https://claude.ai:8443/code?environment=x',
-            'https://claude.ai/not-code?environment=x',
-            'https://claude.ai/code?environment=env_OK&token=CANARY_QUERY',
-            'https://claude.ai/code?token=CANARY_QUERY',
-            'https://claude.ai/code\\evil',
-        ]) {
-            await c.show(custom('badlink', 'healthy', d => { d.claude.workers.server.link = bad; }));
-            ok(!c.button(/Open environment in browser/), `open button shown for ${bad}`);
-            ok(!c.button(/Copy link/), `copy button shown for ${bad}`);
-        }
-    });
-
-    // ---------------- remote access: Codex ----------------
-    test('Remote · Codex', 'connected service, watchdog and SSH all healthy', async c => {
-        await c.show('healthy', 'codex');
-        c.expectText(/Phone link connected · my-laptop/);
-        c.expectText(/SSH server running/);
-        eq(c.model('codex').level, 'ok', 'Codex level');
-    });
-
-    test('Remote · Codex', 'phone link held by Codex Desktop: healthy, no restart offered', async c => {
-        await c.show('codexdesktop', 'codex');
-        c.expectText(/Phone link via Codex Desktop/);
-        ok(!c.button(/Restart service/), 'restart offered');
-        eq(c.model('codex').level, 'ok', 'Codex level');
-    });
-
-    test('Remote · Codex', 'phone link down: "Restart service" asks first, then restarts it in its own scope', async c => {
-        await c.show(custom('relaydown', 'healthy', d => {
-            d.codex.workers.service.relay = {status: 'errored', name: 'my-laptop', observation: 'verified'};
-        }), 'codex');
-        c.expectText(/Phone link errored/);
-        const b = await c.click(/^Restart service/);
-        eq(b.label, 'Stops running Codex tasks · click again', 'armed warning');
-        b.emit('clicked', 1);
-        await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*codex app-server daemon restart/.test(actions()), 'the restart command');
-    });
-
-    test('Remote · Codex', 'service not running: "Start service" runs non-destructive start in its own scope', async c => {
-        await c.show('loggedout', 'codex');
-        c.expectText(/Not running · phone access unavailable/);
-        await c.click(/^Start service/);
-        await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*codex remote-control start --json/.test(actions()), 'the non-destructive start command');
-        ok(!/codex-remote-control\.service/.test(actions()), 'Start service must not invoke mutating watchdog');
-    });
-
-    test('Remote · Codex', 'a stray server: "Fix now" requires confirmation before running dedicated codex-remote-stop-stray helper', async c => {
-        await c.show('heavy', 'codex');
-        c.expectText(/Stray Codex server/); c.expectText(/Blocks phone access/);
-        const b = await c.click(/^Fix now/, 'arm Fix now');
-        eq(b.label, 'Stops unmanaged Codex server · click again', 'armed Fix now warning');
-        await sleep(300);
-        ok(!/codex-remote-stop-stray|codex-remote-control-watchdog|codex-remote-control\.service/.test(actions()), 'first click on Fix now executed nothing');
-        b.emit('clicked', 1);
-        await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*codex-remote-stop-stray/.test(actions()), 'dedicated codex-remote-stop-stray command');
-        ok(!/codex-remote-control-watchdog|codex-remote-control\.service/.test(actions()), 'Fix now must never invoke legacy watchdog or systemd unit');
-    });
-
-    test('Remote · Codex', 'watchdog timer off: "Turn on" enables it', async c => {
-        await c.show(custom('timeroff', 'healthy', d => { d.codex.workers.watchdog.timer_active = false; }), 'codex');
-        c.expectText(/Timer is off/);
-        await c.click(/^Turn on/);
-        await waitFor(() => /systemctl --user enable --now codex-remote-control\.timer/.test(actions()), 'the enable command');
-    });
-
-    test('Remote · Codex', 'a failed watchdog check shows its message and "Check again" performs read-only refresh', async c => {
-        await c.show('heavy', 'codex');
-        c.expectText(/Last check failed/);
-        c.expectText(/stray app-server found; restarting service/);
-        const beforeRuns = runs();
-        await c.click(/^Check again/, 'Check again read-only refresh');
-        await waitFor(() => runs() > beforeRuns, 'read-only refresh started');
-        await c.idle();
-        eq(actions().trim(), '', 'Check again executes zero mutating systemd commands');
-    });
-
-    test('Remote · Codex', 'SSH down is flagged', async c => {
-        await c.show('heavy', 'codex');
-        ok(RANKED(c.row('codex', 'SSH for the Codex app')?.level), 'SSH row not flagged');
-    });
-
-    test('Remote · Codex', 'restarts on the timeline, with the last one\'s time', async c => {
-        await c.show('history', 'codex');
-        c.expectText(/2 restarts today, last (\w{3} )?\d\d:\d\d/);
-    });
-
-    // ---------------- remote access: Gemini ----------------
-    test('Remote · Gemini', 'connected daemon with instance name, sessions and dashboard link', async c => {
-        await c.show('healthy', 'gemini');
-        c.expectText(/Connected · devbox-swift-falcon/);
-        c.expectText(/All 2 on Remote Control/);
-        c.expectText(/Remote access healthy/);
-        eq(c.model('gemini').level, 'ok', 'Gemini level');
-        const orig = Gio.AppInfo.launch_default_for_uri;
-        let opened = null;
-        Gio.AppInfo.launch_default_for_uri = uri => { opened = uri; return true; };
-        try {
-            await c.click(/Open dashboard in browser/);
-        } finally {
-            Gio.AppInfo.launch_default_for_uri = orig;
-        }
-        eq(opened, 'https://antigravity.google.com', 'opened dashboard link');
-    });
-
-    test('Remote · Gemini', 'local terminal sessions stay calm (no warning dot) with /remote-control hint', async c => {
-        await c.show(custom('gemini-local-sessions', 'healthy', d => {
-            d.gemini.workers.sessions = {total: 2, connected: 0};
-        }), 'gemini');
-        c.expectText(/2 open · \/remote-control to share/);
-        eq(c.model('gemini').level, 'ok', 'local sessions do not trigger a warning');
-    });
-
-    test('Remote · Gemini', 'daemon down offers one-click "Start daemon"; reconnecting offers two-step restart', async c => {
-        await c.show('apierror', 'gemini');
-        c.expectText(/Remote Control daemon not running/);
-        await c.click(/^Start daemon/);
-        await waitFor(() => /systemd-run --user --scope --quiet --collect -- \S*agy remote-control start/.test(actions()), 'the start daemon command');
-        clearActions();
-        await c.show('fixes', 'gemini');
-        const b = await c.click(/^Restart anyway/);
-        eq(b.label, 'Ends remote daemon sessions · click again', 'armed warning');
-        b.emit('clicked', 1);
-        await waitFor(() => /systemctl --user restart antigravity-cli-daemon\.service/.test(actions()), 'the restart daemon command');
-    });
-
-    test('Remote · Gemini', 'untrusted, cross-host, userinfo, or non-443 links are never offered on Gemini', async c => {
-        for (const bad of [
-            'https://claude.ai/code?environment=wrong',
-            'https://evil@antigravity.google.com',
-            'https://antigravity.google.com:8443/remote',
-            'https://antigravity.google.com/remote/env_OK?token=CANARY_QUERY',
-            'https://antigravity.google.com.evil.com',
-        ]) {
-            await c.show(custom('badlink-gemini', 'healthy', d => {
-                d.gemini.workers.daemon.link = bad;
-            }), 'gemini');
-            ok(!c.button(/Open dashboard in browser/), `bad link shown: ${bad}`);
-        }
-    });
-
-    // ---------------- fix buttons ----------------
-    test('Fix buttons', 'a fix shows "Working…", then re-checks exactly once', async c => {
-        await c.show('fixes');
-        const b = c.button(/^Restart anyway/);
-        b.emit('clicked', 1); await sleep(60); b.emit('clicked', 1);
-        await waitFor(() => c.ind._actionBusy === 'claude-restart', 'busy state');
-        c.expectText(/Working…/);
-        const before = runs();
-        await waitFor(() => c.ind._actionBusy === null, 'the command to finish');
-        await sleep(3500);
-        eq(runs() - before, 1, 're-checks after the fix');
-    });
-
-    test('Fix buttons', 'closing the menu disarms an armed fix: one click after reopening runs nothing', async c => {
-        await c.show('fixes');
-        await c.click(/^Restart anyway/);
-        c.close(); await sleep(100);
-        c.open(); await c.idle(); await sleep(300);
-        const b = await c.click(/^Restart anyway/);
-        eq(b.label, 'Ends 2 sessions · click again', 'arms again instead of running');
-        await sleep(700);
-        ok(!/restart claude/.test(actions()), 'ran after a single click');
-    });
-
-    test('Fix buttons', 'other fix buttons are disabled while one runs', async c => {
-        await c.show('fixes', 'codex');
-        const fix = c.button(/^Fix now/);
-        fix.emit('clicked', 1); await sleep(60); fix.emit('clicked', 1);
-        await waitFor(() => c.ind._actionBusy !== null, 'busy');
-        c.expectText(/Stopping stray Codex server…/, 'explicit footer busy text');
-        const others = c.buttons(/^(Restart service|Check again)/);
-        ok(others.length > 0 && others.every(b => !b.reactive), 'other buttons still clickable');
-    });
-
-    test('Fix buttons', 'a failed fix redacts secrets and shows actionable error in footer and under its button', async c => {
-        await c.show('fixes', 'codex');
-        write(`${SC}/action-fail`, 'simulated failure Bearer secret_tok_canary user@canary.example sk-secretcanary1234');
-        const fix = c.button(/^Fix now/);
-        fix.emit('clicked', 1); await sleep(60); fix.emit('clicked', 1);
-        await waitFor(() => c.ind._actionBusy === null && c.ind._actionErr, 'the failure');
-        ok(/failed/.test(c.ind._status.text), `footer: ${c.ind._status.text}`);
-        c.expectText(/simulated failure/, 'actionable failure preserved');
-        c.expectNoText(/secret_tok_canary|user@canary\.example|sk-secretcanary1234/, 'secrets scrubbed from UI error');
-    });
-
-    // ---------------- health summary and panel ----------------
     test('Health', 'healthy everywhere: green summary, no panel dot', async c => {
         await c.show('healthy');
-        c.expectText(/Remote access healthy/);
+        c.expectText(/Weekly at 24%/);
+        for (const provider of ['claude', 'codex', 'gemini']) {
+            c.tab(provider);
+            await sleep(100);
+            eq(Object.keys(c.ind._pages[provider].sections), ['banner', 'account', 'limits', 'tokens'], 'provider sections');
+        }
         ok(!c.ind._badge.visible, 'panel dot visible');
     });
 
-    test('Health', 'trouble: the summary counts the issues and the panel dot turns red', async c => {
-        await c.show('fixes');
-        c.expectText(/5-hour at 92% · 3 remote issues/);
+    test('Health', 'trouble: the summary shows the highest limit and the panel dot turns red', async c => {
+        await c.show('heavy');
+        c.expectText(/5-hour at 92%/);
         ok(c.ind._badge.visible && c.ind._badge.has_style_class_name('au-level-bad'), 'red panel dot');
-    });
-
-    test('Health', 'partial data: missing parts are said to be unavailable, not hidden', async c => {
-        await c.show('partial');
-        c.expectText(/Worker status unavailable/);
-        c.expectText(/Remote access status unknown/);
     });
 
     // ---------------- shared Rex server dock ----------------
@@ -1091,6 +813,8 @@ function defineTests(ext) {
         c.ind._rexToggle.emit('clicked', 1);
         await sleep(250);
         ok(c.ind._rexExpanded, 'expanded on click');
+        for (const name of ['Claude', 'Codex', 'Gemini'])
+            ok(visibleTexts(c.ind._rexHost).includes(name), 'Rex drawer names ' + name);
         c.expectText(/Up 4h \d+m · 4 panes/);
         c.expectText(/rex-fedora\.tail624f02\.ts\.net/);
         ok(c.button(/^Restart$/), 'Restart button');
@@ -1126,12 +850,8 @@ function defineTests(ext) {
         const expandedToggleRef = c.ind._rexToggle;
         c.tab('codex'); await sleep(250);
         ok(c.ind._rexExpanded && c.ind._rexToggle === expandedToggleRef, 'Rex stayed open on Codex without rebuild');
-        // Provider Remote Access sections remain completely intact
-        c.expectText(/Phone link connected · my-laptop/);
         c.tab('gemini'); await sleep(250);
-        c.expectText(/Connected · devbox-swift-falcon/);
         c.tab('claude'); await sleep(250);
-        c.expectText(/Connected · 2\/32 sessions/);
     });
 
     test('Rex', 'Restart and Stop ask twice when sessions are active, keep settling state, and never widen the menu', async c => {
@@ -1548,7 +1268,7 @@ function defineTests(ext) {
         }
     });
 
-    test('Rex', 'unreadable systemd keeps previously observed Rex unverified, isolates provider errors, and recovers on Refresh', async c => {
+    test('Rex', 'unreadable systemd keeps previously observed Rex unverified, and recovers on Refresh', async c => {
         const rexText = () => visibleTexts(c.ind._rexHost).join('\n');
 
         // 1) Never-seen Rex stays hidden on unreadable systemd
@@ -1585,29 +1305,12 @@ function defineTests(ext) {
         ok(!c.button(/^Restart$/) && !c.button(/^Stop$/), 'no Restart/Stop buttons while unverified');
         ok(/Restart failed · Rex unverified/.test(c.ind._status.text), `footer reports Restart + Rex unverified: ${c.ind._status.text}`);
 
-        write(`${SC}/action-fail`, 'claude-start-distinct-error');
-        c.ind._runAction({
-            id: 'claude-start', label: 'Start server',
-            argv: ['systemctl', '--user', 'start', 'claude-remote-control.service'], done: 'Started',
-        });
-        await waitFor(() => c.ind._actionBusy === null && c.ind._actionErr?.id === 'claude-start', 'provider action fails while unverified');
-        ok(/rex-restart-distinct-error/.test(rexText()), 'Rex drawer keeps its own distinct error while unverified');
-        ok(!/claude-start-distinct-error/.test(rexText()), 'Claude error does not leak into Rex drawer');
-        ok(/Start server failed · Rex unverified/.test(c.ind._status.text), `footer explicitly names Rex unverified: ${c.ind._status.text}`);
-
-        // 4) Readable Refresh clears unverified AND Rex's independent error STILL survives another provider failure!
         scenario('rex-failed', 0.1);
         c.ind._refreshButton.emit('clicked', 1);
         await waitFor(() => c.ind._proc === null && c.ind._rexSettling === null, 'Refresh recovers once systemd is reachable', 4000);
         ok(/Service failed/.test(rexText()), 'Refresh restores verified Rex status after systemd recovery');
         ok(/rex-restart-distinct-error/.test(rexText()), 'Rex error survives readable Refresh');
 
-        c.ind._runAction({
-            id: 'claude-start', label: 'Start server',
-            argv: ['systemctl', '--user', 'start', 'claude-remote-control.service'], done: 'Started',
-        });
-        await waitFor(() => c.ind._actionBusy === null && c.ind._actionErr?.id === 'claude-start', 'provider action fails after readable recheck');
-        ok(/rex-restart-distinct-error/.test(rexText()), 'Rex drawer STILL keeps its distinct error even after readable recheck + unrelated provider failure');
         GLib.unlink(`${SC}/action-fail`);
     });
 
@@ -1712,69 +1415,6 @@ function defineTests(ext) {
         await c.idle();
     });
 
-    test('Security', 'click-time Claude occupancy confirmation guards stale/malformed 0/32 and allows verified 0/32', async c => {
-        // 1) Stale 0/32 (aged > 30 s) MUST require confirmation
-        await c.show(custom('claude-reconn-zero', 'fixes', d => {
-            d.claude.workers.server.capacity = '0/32';
-            d.claude.workers.server.sessions = [];
-        }));
-        c.ind._providerFetchedMono -= 40_000_000;
-        const staleBtn = await c.click(/^Restart anyway/, 'stale 0/32 restart');
-        eq(staleBtn.label, 'Status may be outdated · click again', 'stale 0/32 arms instead of executing');
-        await sleep(200);
-        ok(!/restart claude/.test(actions()), 'stale 0/32 ran nothing on first click');
-
-        // 2) Malformed capacity MUST require confirmation even if verification flags are set
-        await c.show(custom('claude-reconn-badcap', 'fixes', d => {
-            d.claude.workers.server.capacity = 'Capacity: 0/abc';
-            d.claude.workers.server.capacity_verified = true;
-            d.claude.workers.server.observation = 'verified';
-            d.claude.workers.server.connectivity_observation = 'verified';
-            d.claude.workers.server.occupancy_observation = 'verified';
-            d.claude.workers.server.sessions = [];
-        }));
-        const badCapBtn = await c.click(/^Restart anyway/, 'malformed capacity restart');
-        eq(badCapBtn.label, 'Ends its sessions · click again', 'malformed capacity arms');
-        await sleep(200);
-        ok(!/restart claude/.test(actions()), 'malformed capacity ran nothing on first click');
-
-        // 2b) Historical/unverified or missing occupancy verification on 0/32 MUST require confirmation (R2-02, R3-05, R5-04)
-        for (const [tag, patch] of [
-            ['missing-occ', srv => { srv.capacity_verified = true; delete srv.occupancy_observation; }],
-            ['null-occ', srv => { srv.capacity_verified = true; srv.occupancy_observation = null; }],
-            ['unverified-occ', srv => { srv.capacity_verified = true; srv.occupancy_observation = 'unverified'; }],
-            ['null-verified', srv => { srv.capacity_verified = null; srv.occupancy_observation = 'verified'; }],
-            ['string-verified', srv => { srv.capacity_verified = 'true'; srv.occupancy_observation = 'verified'; }],
-            ['false-verified', srv => { srv.capacity_verified = false; srv.occupancy_observation = 'verified'; }],
-        ]) {
-            clearActions();
-            await c.show(custom(`claude-reconn-${tag}`, 'fixes', d => {
-                d.claude.workers.server.capacity = '0/32';
-                d.claude.workers.server.observation = 'verified';
-                d.claude.workers.server.connectivity_observation = 'verified';
-                d.claude.workers.server.sessions = [];
-                patch(d.claude.workers.server);
-            }));
-            const btn = await c.click(/^Restart anyway/, `${tag} 0/32 restart`);
-            eq(btn.label, 'Capacity unverified · click again', `${tag}: 0/32 arms instead of executing`);
-            await sleep(150);
-            ok(!/restart claude/.test(actions()), `${tag}: ran nothing on first click`);
-        }
-
-        // 3) Fresh affirmatively verified 0/32 (capacity_verified: true, occupancy_observation: 'verified') allows one-click restart
-        clearActions();
-        await c.show(custom('claude-reconn-verified-zero', 'fixes', d => {
-            d.claude.workers.server.capacity = '0/32';
-            d.claude.workers.server.capacity_verified = true;
-            d.claude.workers.server.observation = 'verified';
-            d.claude.workers.server.connectivity_observation = 'verified';
-            d.claude.workers.server.occupancy_observation = 'verified';
-            d.claude.workers.server.sessions = [];
-        }));
-        await c.click(/^Restart anyway/, 'fresh verified 0/32 one-click restart');
-        await waitFor(() => /systemctl --user restart claude-remote-control\.service/.test(actions()), 'fresh verified 0/32 runs in one click');
-    });
-
     test('Security', 'R3-03/R4-02: confirming Switch… cancels in-flight pre-switch stream, rejects stale runs, purges before Frame 1, and stays suppressed on failure', async c => {
         await c.show('healthy', 'codex');
         c.expectText(/user@example\.com/);
@@ -1833,7 +1473,6 @@ function defineTests(ext) {
         c.expectNoText(/^Plus$/m, 'before Frame 1: previous plan purged');
         c.expectNoText(/^11%$/m, 'before Frame 1: previous limits purged');
         c.expectNoText(/^24\.5M$|^152\.0M$|^1\.84B$/m, 'before Frame 1: previous Codex account-wide tokens purged');
-        c.expectText(/Phone link connected/, 'before Frame 1: local Remote access preserved');
         // Let the strictly newer post-switch run finish naturally and resolve _switchPending.
         await c.idle(); await sleep(150);
         ok(!c.ind._switchPending.has('codex'), 'R4-02: strictly newer live run resolves _switchPending');
@@ -1886,192 +1525,6 @@ function defineTests(ext) {
         c.expectNoText(/No active limit windows/, 'R7-08: never mislabels API-key mode as No active limit windows');
     });
 
-    test('Security', 'R3-01: missing codex-remote-stop-stray disables Fix now even if legacy watchdog exists', async c => {
-        const helper = `${HOME}/.local/bin/codex-remote-stop-stray`;
-        const legacy = `${HOME}/.local/bin/codex-remote-control-watchdog`;
-        const backup = `${HOME}/.local/bin/codex-remote-stop-stray.bak`;
-        GLib.rename(helper, backup);
-        write(legacy, '#!/bin/sh\necho LEGACY_CALLED >> "$HOME/scenarios/actions.log"\nexit 0\n');
-        GLib.chmod(legacy, 0o755);
-        try {
-            await c.show('heavy', 'codex');
-            ok(!c.button(/^Fix now/), 'Fix now absent when dedicated helper is missing');
-            c.expectText(/Run \.\/install\.sh to enable safe stray cleanup/, 'install.sh hint shown when helper absent');
-            ok(!/LEGACY_CALLED/.test(actions()), 'legacy watchdog never invoked');
-        } finally {
-            GLib.rename(backup, helper);
-            if (exists(legacy))
-                GLib.unlink(legacy);
-        }
-        await c.show('heavy', 'codex');
-        ok(c.button(/^Fix now/) !== null, 'Fix now restored once dedicated helper is installed');
-    });
-
-    test('Security', 'unknown/unverified Claude/Gemini daemons and all-pending Codex workers suppress repairs and false healthy banners', async c => {
-        // R3-04: Active Claude with null state & observation=unverified never offers Restart anyway
-        await c.show(custom('claude-null-unv', 'healthy', d => {
-            d.claude.workers.server = {
-                service_active: true, since: nowS() - 300, state: null, capacity: null,
-                capacity_verified: false, link: null, sessions: [], observation: 'unverified',
-            };
-        }), 'claude');
-        c.expectText(/Status unknown/, 'active Claude null/unverified shows Status unknown');
-        ok(!c.button(/Restart/), 'active Claude null/unverified offers no Restart anyway button');
-
-        // R4-04: Active Connected + observation=unverified MUST NOT render "Remote access healthy"
-        await c.show(custom('claude-conn-unv', 'healthy', d => {
-            d.claude.workers.server = {
-                service_active: true, since: nowS() - 300, state: 'Connected', capacity: '0/32',
-                capacity_verified: false, link: null, sessions: [], observation: 'unverified',
-            };
-        }), 'claude');
-        c.expectText(/Unknown/, 'R4-04: Claude Connected+unverified renders Unknown chip');
-        c.expectNoText(/Remote access healthy/, 'R4-04: Claude Connected+unverified never claims Remote access healthy');
-
-        // R5-03: Missing observation on stopped or active service NEVER emits Start or Remote access healthy;
-        // real collector watchdog timer_state: "reloading" renders calm Reloading…!
-        await c.show(custom('claude-no-obs-down', 'healthy', d => {
-            d.claude.workers.server = {service_active: false, state: null, sessions: []};
-        }), 'claude');
-        c.expectText(/Unknown/, 'R5-03: Claude service_active:false without observation renders Unknown');
-        ok(!c.button(/Start server/), 'R5-03: missing observation on stopped Claude offers no Start server');
-
-        await c.show(custom('codex-wd-timer-reloading', 'healthy', d => {
-            d.codex.workers.watchdog = {timer_active: null, timer_state: 'reloading', observation: 'unverified'};
-        }), 'codex');
-        c.expectText(/Reloading…/, 'R5-03: real collector watchdog timer_state=reloading renders calm Reloading…');
-        ok(!c.button(/Turn on/), 'R5-03: watchdog timer_state=reloading offers no Turn on button');
-
-        // R7-04: Unavailable process scans for Claude & Gemini sessions render Unknown + warning (NEVER None / healthy).
-        await c.show(custom('claude-sessions-unavail', 'healthy', d => {
-            d.claude.workers.sessions = {total: 0, connected: 0, not_connected: [], observation: 'unavailable'};
-        }), 'claude');
-        c.expectText(/Session status unavailable/, 'R7-04: Claude unavailable sessions renders Session status unavailable');
-        c.expectNoText(/No interactive sessions open/, 'R7-04: Claude unavailable sessions never claims No interactive sessions open');
-        c.expectNoText(/Remote access healthy/, 'R7-04: Claude unavailable sessions never claims Remote access healthy');
-
-        await c.show(custom('gemini-sessions-unavail', 'healthy', d => {
-            d.gemini.workers.sessions = {total: 0, connected: 0, observation: 'unavailable'};
-        }), 'gemini');
-        c.expectText(/Session status unavailable/, 'R7-04: Gemini unavailable sessions renders Session status unavailable');
-        c.expectNoText(/Remote access healthy/, 'R7-04: Gemini unavailable sessions never claims Remote access healthy');
-
-        // R7-05: Two-frame Codex stopped process discovery + pending relay -> NO Start service -> connected relay -> Unknown.
-        const rf1 = JSON.parse(readText(`${SC}/healthy.json`));
-        rf1.codex.workers.service = {running: false, observation: 'verified', relay: null};
-        rf1.pending = ['codex.relay'];
-        const rf2 = JSON.parse(readText(`${SC}/healthy.json`));
-        rf2.codex.workers.service = {running: false, observation: 'verified', relay: {status: 'connected', connected: true, observation: 'verified'}};
-        rf2.pending = [];
-        write(`${SC}/r7-05-relay-pending.stream`, `0.05 ${JSON.stringify(rf1)}\n0.5 ${JSON.stringify(rf2)}\n`);
-        c.close(); await c.idle();
-        scenario('r7-05-relay-pending', 0.05);
-        c.tab('codex'); c.open();
-        await waitFor(() => c.ind._pending.has('codex.relay'), 'R7-05 Frame 1 pending relay');
-        ok(!c.button(/^Start service/), 'R7-05 Frame 1: stopped Codex with pending relay offers NO Start service');
-        await c.idle(); await sleep(100);
-        c.expectText(/Service status inconsistent/, 'R7-05 Frame 2: connected relay renders inconsistent Unknown');
-        ok(!c.button(/^Start service/), 'R7-05 Frame 2: contradictory stopped+connected offers NO Start service');
-
-        // R8-05: Early stream termination with pending codex.relay AND explicit unavailable relay both suppress Start service.
-        write(`${SC}/r8-05-relay-early-die.stream`, `0.05 ${JSON.stringify(rf1)}\n`);
-        c.close(); await c.idle();
-        scenario('r8-05-relay-early-die', 0.05);
-        c.tab('codex'); c.open();
-        await c.idle(); await sleep(120);
-        c.expectText(/Relay status unavailable/, 'R8-05: early-terminated relay renders Relay status unavailable');
-        ok(!c.button(/^Start service/), 'R8-05: early-terminated relay suppresses Start service');
-
-        await c.show(custom('r8-05-relay-unavail', 'healthy', d => {
-            d.codex.workers.service = {running: false, observation: 'verified', relay: {status: 'unavailable', observation: 'unavailable'}};
-        }), 'codex');
-        c.expectText(/Relay status unavailable/, 'R8-05: unavailable relay renders Relay status unavailable');
-        ok(!c.button(/^Start service/), 'R8-05: unavailable relay suppresses Start service');
-
-        // R4-04: Transitional activating state stays calm with NO Start button
-        await c.show(custom('claude-activating', 'healthy', d => {
-            d.claude.workers.server = {
-                service_active: false, service_state: 'activating', since: null, state: null,
-                capacity: null, capacity_verified: false, link: null, sessions: [],
-            };
-        }), 'claude');
-        c.expectText(/Starting…/, 'R4-04: transitional activating renders Starting…');
-        c.expectText(/Checking remote access…/, 'R4-04: transitional activating banner is calm Checking remote access…');
-        ok(!c.button(/Start server/), 'R4-04: transitional activating offers no Start server button');
-
-        // R4-05 / Neon R4-01: Real collector Claude Reconnecting (connectivity verified, occupancy unverified)
-        // preserves 2-step Restart anyway button while guarding against accidental 1-click restart!
-        clearActions();
-        await c.show(custom('claude-real-reconn', 'healthy', d => {
-            d.claude.workers.server = {
-                service_active: true, service_state: 'active', since: nowS() - 300, state: 'Reconnecting',
-                capacity: '0/32', capacity_verified: false, link: null, sessions: [],
-                observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'unverified',
-            };
-        }), 'claude');
-        const realReconnBtn = await c.click(/^Restart anyway/, 'R4-05: real collector Claude Reconnecting exposes Restart anyway');
-        eq(realReconnBtn.label, 'Capacity unverified · click again', 'R4-05: first click arms 2-step confirmation');
-        await sleep(150);
-        ok(!/restart claude/.test(actions()), 'R4-05: first click executes nothing');
-        await c.click(/Capacity unverified · click again/, 'R4-05: second click executes restart');
-        await waitFor(() => /systemctl --user restart claude-remote-control\.service/.test(actions()),
-            'R4-05: second click restarts Claude server');
-
-        // R12-05 & R13-04: Connected Claude server with capacity_verified=false NEVER renders "Connected · 0/32 sessions"
-        // AND suppresses the clickable claude.ai/code session link when occupancy/capacity is unverified.
-        await c.show(custom('claude-conn-unv-cap', 'healthy', d => {
-            d.claude.workers.server = {
-                service_active: true, since: nowS() - 300, state: 'Connected',
-                capacity: '0/32', capacity_verified: false, link: 'https://claude.ai/code?environment=env_UNV', sessions: [],
-                observation: 'verified', connectivity_observation: 'verified', occupancy_observation: 'unverified',
-            };
-        }), 'claude');
-        c.expectText(/Connected · Capacity unverified/, 'R12-05: Connected Claude with unverified capacity shows Capacity unverified');
-        c.expectNoText(/0\/32 sessions/, 'R12-05: Connected Claude with unverified capacity never shows 0/32 sessions');
-        ok(!c.button(/Open environment in browser/), 'R13-04: unverified Claude occupancy suppresses Open environment button');
-
-        // R11-05: Defense-in-depth redaction on Gemini daemon instance_name
-        await c.show(custom('gemini-inst-redact', 'healthy', d => {
-            d.gemini.workers.daemon = {
-                service_active: true, since: nowS() - 300, state: 'Connected',
-                instance_name: 'lab token=CANARY_HOST', link: 'https://antigravity.google.com',
-                observation: 'verified',
-            };
-        }), 'gemini');
-        c.expectText(/Connected · lab token=\[redacted\]/, 'R11-05: Gemini instance_name credential redacted');
-        c.expectNoText(/CANARY_HOST/, 'R11-05: Gemini instance_name never leaks canary');
-
-        // R2-CODE-1 & R2-13: Real collector Gemini Unknown/unverified payload
-        await c.show(custom('gemini-unknown-unv', 'healthy', d => {
-            d.gemini.workers.daemon = {
-                service_active: true, since: nowS() - 300, state: 'Unknown', instance_name: 'devbox',
-                link: 'https://antigravity.google.com', drops_today: null, observation: 'unverified', journal_ok: true,
-            };
-        }), 'gemini');
-        c.expectText(/Status unknown · devbox/, 'Gemini Unknown/unverified renders clean status');
-        c.expectNoText(/Unknown…/, 'Gemini Unknown/unverified must not append ellipsis');
-        ok(!c.button(/Restart/), 'Gemini Unknown/unverified offers no restart button');
-
-        // R2-CODE-2, R2-13 & R3-04: Frame 1 all-pending Codex workers render Checking… and calm Checking remote access… banner
-        const f1 = JSON.parse(readText(`${SC}/healthy.json`));
-        f1.codex.workers.service = {running: null, since: null, relay: null, observation: 'pending'};
-        f1.codex.workers.watchdog = {timer_active: null, observation: 'pending'};
-        f1.codex.workers.ssh = {active: null, observation: 'pending'};
-        f1.pending = ['codex.service', 'codex.relay', 'codex.watchdog', 'codex.ssh'];
-        const f2 = JSON.parse(readText(`${SC}/healthy.json`));
-        f2.pending = [];
-        write(`${SC}/pending-workers.stream`, `0.05 ${JSON.stringify(f1)}\n0.9 ${JSON.stringify(f2)}\n`);
-        c.close(); await c.idle();
-        scenario('pending-workers', 0.05);
-        c.tab('codex'); c.open();
-        await waitFor(() => c.ind._pending.has('codex.service'), 'all-pending codex frame');
-        c.expectText(/Checking remote access…/, 'R3-04: all-pending Codex shows calm Checking remote access… banner');
-        c.expectNoText(/Remote access healthy/, 'R3-04: all-pending Codex must never claim Remote access healthy');
-        ok(!c.button(/Restart service/), 'pending Codex service offers no premature Restart service button');
-        ok(!c.button(/Turn on/), 'pending Codex watchdog offers no premature Turn on button');
-        await c.idle();
-    });
-
     test('Security', 'hung actions time out cleanly, kill parent + descendants, skip step 2, and redact all credential canaries', async c => {
         await c.show('healthy');
         const origTimeout = c.ind._actionTimeoutMs;
@@ -2118,9 +1571,11 @@ function defineTests(ext) {
             ok(Date.now() - t0 < 2200, `inherited stderr finished fast (${Date.now() - t0} ms)`);
             if (c.ind._recheckId) { GLib.source_remove(c.ind._recheckId); c.ind._recheckId = 0; }
 
-            // 3) Full ActionRunner -> _actionErr -> rendered worker-row au-action-error path (R3-02, R4-01, R5-01)
-            // Switch to `fixes` so id 'claude-restart' renders its visible .au-action-error label on screen!
-            await c.show('fixes', 'claude');
+            // Exercise the real Rex error label and the full redaction path.
+            await c.show('rex-running');
+            if (!c.ind._rexExpanded)
+                c.ind._rexToggle.emit('clicked', 1);
+            await sleep(250);
             const renderedActionErrorText = () => {
                 const found = [];
                 walk(c.menu(), a => {
@@ -2130,17 +1585,17 @@ function defineTests(ext) {
                 return found.join('\n');
             };
             c.ind._runAction({
-                id: 'claude-restart', label: 'Excess stderr', busy: 'Running…',
+                id: 'rex-restart', label: 'Excess stderr', busy: 'Running…',
                 argv: ['sh', '-c', 'head -c 200000 /dev/zero | tr "\\0" "x" >&2; echo "" >&2; echo "Bearer big_secret_99 failed" >&2; exit 1'],
                 done: 'Done', recheckMs: 60_000,
             });
             await waitFor(() => c.ind._actionBusy === null, 'excess stderr action exits', 4000);
-            ok(c.ind._actionErr && c.ind._actionErr.text.length <= 160, 'stderr clipped <= 160 chars');
-            ok(!c.ind._actionErr.text.includes('big_secret_99'), 'canary scrubbed from excess stderr');
+            ok(c.ind._rexErr && c.ind._rexErr.text.length <= 160, 'stderr clipped <= 160 chars');
+            ok(!c.ind._rexErr.text.includes('big_secret_99'), 'canary scrubbed from excess stderr');
 
             // R5-01: JSON password crossing the exact 16 KiB capture boundary through ActionRunner -> au-action-error!
             c.ind._runAction({
-                id: 'claude-restart', label: '16KiB boundary', busy: 'Running…',
+                id: 'rex-restart', label: '16KiB boundary', busy: 'Running…',
                 argv: ['sh', '-c',
                     'python3 -c \'import sys; sys.stderr.write("x"*16370 + "\\"password\\":\\"CANARY_16K_BOUNDARY_SECRET\\"\\n")\'; exit 1'],
                 done: 'Done', recheckMs: 60_000,
@@ -2148,26 +1603,26 @@ function defineTests(ext) {
             await waitFor(() => c.ind._actionBusy === null, '16 KiB boundary action exits', 4000);
             const rowErr16k = renderedActionErrorText();
             ok(rowErr16k.length > 0, 'R5-01: 16 KiB failure renders visible .au-action-error row label');
-            eq(c.ind._actionErr.text, 'Command failed (output truncated).', 'R6-01: 16 KiB sensitive truncation returns exact generic message');
-            ok(!c.ind._actionErr.text.includes('CANARY_16K') && !rowErr16k.includes('CANARY_16K'),
-                `R5-01: 16 KiB crossing password never leaks in _actionErr or rendered label (${rowErr16k})`);
+            eq(c.ind._rexErr.text, 'Command failed (output truncated).', 'R6-01: 16 KiB sensitive truncation returns exact generic message');
+            ok(!c.ind._rexErr.text.includes('CANARY_16K') && !rowErr16k.includes('CANARY_16K'),
+                `R5-01: 16 KiB crossing password never leaks in _rexErr or rendered label (${rowErr16k})`);
 
             // R12-02: Real ActionRunner subprocess stderr carrying raw 8-bit 0x9B CSI byte (decodeUntrustedBytes -> redactError -> .au-action-error).
             c.ind._runAction({
-                id: 'claude-restart', label: 'Raw 0x9B C1', busy: 'Running…',
+                id: 'rex-restart', label: 'Raw 0x9B C1', busy: 'Running…',
                 argv: ['sh', '-c',
                     'python3 -c \'import sys; sys.stderr.buffer.write(b"raw9b \\x9b31msk-ant-api99123456\\x9b0m\\n")\'; exit 1'],
                 done: 'Done', recheckMs: 60_000,
             });
             await waitFor(() => c.ind._actionBusy === null, 'raw 0x9B action exits', 4000);
             const rowErr9b = renderedActionErrorText();
-            ok(rowErr9b.includes('raw9b') && c.ind._actionErr.text.includes('raw9b'),
+            ok(rowErr9b.includes('raw9b') && c.ind._rexErr.text.includes('raw9b'),
                 `R12-02: raw 0x9B rendered error keeps marker (${rowErr9b})`);
-            ok(!c.ind._actionErr.text.includes('sk-ant-api99123456') && !rowErr9b.includes('sk-ant-api99123456'),
+            ok(!c.ind._rexErr.text.includes('sk-ant-api99123456') && !rowErr9b.includes('sk-ant-api99123456'),
                 `R12-02: raw 0x9B CSI sk- token never leaks (${rowErr9b})`);
 
             // R12-13 & R13-01..R19-05: Drive rendered action-error verification directly from shared verify/redaction-corpus.json
-            // covering ALL 164/164 corpus canaries (c01-c164) through _actionErr -> real .au-action-error St.Label!
+            // covering ALL 164/164 corpus canaries (c01-c164) through _rexErr -> real .au-action-error St.Label!
             const {redactError} = await import('./lib/format.js');
             const corpusPath = `${SC}/redaction-corpus.json`;
             ok(exists(corpusPath), `R12-13: shared redaction corpus staged at ${corpusPath}`);
@@ -2176,18 +1631,18 @@ function defineTests(ext) {
                 `R12-13: expected >= 164 shared corpus canaries, got ${corpus.canaries?.length}`);
             for (const entry of corpus.canaries) {
                 const redacted = redactError(entry.input, 160);
-                c.ind._actionErr = {id: 'claude-restart', text: redacted || 'The command failed.'};
+                c.ind._rexErr = {id: 'rex-restart', text: redacted || 'The command failed.'};
                 c.ind._render('patch');
-                ok(c.ind._actionErr.text.length <= 160, `R12-13 [${entry.name}]: clipped <= 160 chars`);
+                ok(c.ind._rexErr.text.length <= 160, `R12-13 [${entry.name}]: clipped <= 160 chars`);
                 const rowErr = renderedActionErrorText();
                 ok(rowErr.length > 0, `R12-13 [${entry.name}]: rendered .au-action-error visible`);
                 const screenText = c.text();
                 for (const m of entry.must_contain ?? []) {
-                    ok(c.ind._actionErr.text.includes(m), `R12-13 [${entry.name}]: marker ${m} missing in _actionErr (${c.ind._actionErr.text})`);
+                    ok(c.ind._rexErr.text.includes(m), `R12-13 [${entry.name}]: marker ${m} missing in _rexErr (${c.ind._rexErr.text})`);
                     ok(rowErr.includes(m), `R12-13 [${entry.name}]: marker ${m} missing in .au-action-error (${rowErr})`);
                 }
                 for (const f of entry.forbidden ?? []) {
-                    ok(!c.ind._actionErr.text.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked in _actionErr`);
+                    ok(!c.ind._rexErr.text.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked in _rexErr`);
                     ok(!rowErr.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked in .au-action-error`);
                     ok(!screenText.includes(f), `R12-13 [${entry.name}]: forbidden ${f} leaked on screen`);
                 }
@@ -2207,8 +1662,8 @@ function defineTests(ext) {
                     done: 'Done', recheckMs: 60_000,
                 });
                 await waitFor(() => c.ind._actionBusy === null, 'missing-setsid action completes immediately', 2000);
-                ok(/setsid process-group launcher unavailable/.test(c.ind._actionErr?.text ?? ''),
-                    `R4-08: missing setsid reports explicit error (${c.ind._actionErr?.text})`);
+                ok(/setsid process-group launcher unavailable/.test(c.ind._rexErr?.text ?? ''),
+                    `R4-08: missing setsid reports explicit error (${c.ind._rexErr?.text})`);
                 ok(!exists(noSetsidMarker), 'R4-08: missing setsid never executed child command');
 
                 c.ind._actionRunner._resolveSetsid = origResolve;
@@ -2219,8 +1674,8 @@ function defineTests(ext) {
                     done: 'Done', recheckMs: 60_000,
                 });
                 await waitFor(() => c.ind._actionBusy === null, 'missing-kill action completes immediately', 2000);
-                ok(/trusted kill utility unavailable/.test(c.ind._actionErr?.text ?? ''),
-                    `R5-08: missing trusted kill reports explicit error (${c.ind._actionErr?.text})`);
+                ok(/trusted kill utility unavailable/.test(c.ind._rexErr?.text ?? ''),
+                    `R5-08: missing trusted kill reports explicit error (${c.ind._rexErr?.text})`);
                 ok(!exists(noSetsidMarker), 'R5-08: missing trusted kill never executed child command');
             } finally {
                 c.ind._actionRunner._resolveSetsid = origResolve;
@@ -2250,37 +1705,18 @@ function defineTests(ext) {
     });
 
     // ---------------- layout, visual geometry & scrollbar clearance ----------------
-    test('Layout', 'no ellipsized actionable labels, centered chips, 6-window clearance, and scrollbar clearance on 768p/2x', async c => {
-        // 1) Centered chips & non-ellipsized banner/details on heavy & many
+    test('Layout', 'no ellipsized actionable labels, 6-window clearance, and scrollbar clearance on 768p/2x', async c => {
+        // 1) Non-ellipsized banner on heavy & many
         await c.show('heavy');
         const checkUnclipped = tag => {
             walk(c.menu(), a => {
                 if (a instanceof St.Label && a.mapped &&
-                    (a.has_style_class_name('au-banner-text') || a.has_style_class_name('au-row-detail') ||
-                     a.has_style_class_name('au-row-hint'))) {
+                    a.has_style_class_name('au-banner-text')) {
                     ok(!a.clutter_text.get_layout().is_ellipsized(), `${tag}: ellipsized ${a.style_class}: ${a.text}`);
                 }
             });
         };
         checkUnclipped('heavy');
-
-        let checkedChips = 0;
-        walk(c.menu(), a => {
-            if (a.mapped && a.has_style_class_name?.('au-chip')) {
-                const inner = a.get_children()[0];
-                if (inner && inner.mapped) {
-                    const [cx] = a.get_transformed_position();
-                    const [cw] = a.get_transformed_size();
-                    const [ix] = inner.get_transformed_position();
-                    const [iw] = inner.get_transformed_size();
-                    const leftGap = ix - cx;
-                    const rightGap = (cx + cw) - (ix + iw);
-                    ok(Math.abs(leftGap - rightGap) <= 4, `chip not centered (left=${leftGap.toFixed(1)}, right=${rightGap.toFixed(1)})`);
-                    checkedChips++;
-                }
-            }
-        });
-        ok(checkedChips >= 2, `checked ${checkedChips} chips`);
 
         // 2) Six-window 3-column clearance >= 6 px and unwrapped banner/labels
         await c.show('many');
@@ -2376,7 +1812,6 @@ function defineTests(ext) {
                 ringWithAcc++;
         });
         ok(ringWithAcc >= 1, 'rings expose descriptive accessible_name');
-        ok(c.button(/Open environment in browser/)?.accessible_name === 'Open environment in browser', 'browser link accessible_name');
 
         // Real virtual keyboard events through Clutter's seat (GNOME Shell 50/51 ClutterBackend API)
         const seat = global.stage.get_context().get_backend().get_default_seat();
@@ -2508,13 +1943,10 @@ function defineTests(ext) {
         await c.show('real-collector');
         c.expectText(/user@example\.com/); c.expectText(/Example Org/); c.expectText(/^Ultra$/m);
         c.expectText(/Live limits are off/);
-        c.expectText(/Connected · 2\/32 sessions/); c.expectText(/• Refactor auth flow/);
-        c.expectText(/2 drops today, longest 14s/);
         c.tab('codex'); await sleep(500);
         c.expectText(/codex-user@example\.com/); c.expectText(/^Plus$/m);
         c.expectText(/^7%$/m); c.expectText(/^11%$/m); c.expectText(/^500$/m);
         c.expectText(/^1\.0M$/m); c.expectText(/^28\.0M$/m); c.expectText(/^1\.84B$/m);
-        c.expectText(/Phone link connected · my-laptop/);
         c.tab('gemini'); await sleep(500);
         c.expectText(/gemini-user@example\.com|user@example\.com/); c.expectText(/^Ultra$/m);
         c.expectText(/Google login/);
@@ -2529,14 +1961,13 @@ function defineTests(ext) {
         });
         eq(pools, ['gemini', 'partner'], 'Gemini and Claude & GPT pool cards');
         c.expectText(/from cache/);
-        c.expectText(/Connected/);
     });
 
     // ---------------- performance ----------------
     test('Performance', 'each streamed frame redraws in under 40 ms', async c => {
         c.ind.__frameMs = [];
         await c.show('stream');
-        await c.show('history');
+        await c.show('two');
         const ms = c.ind.__frameMs;
         ok(ms.length >= 3, `frames measured: ${ms.length}`);
         const worst = Math.max(...ms);
@@ -2555,7 +1986,7 @@ function defineTests(ext) {
     });
 
     test('Performance', 'switching tabs takes under 16 ms after idle pre-warm', async c => {
-        await c.show('history');
+        await c.show('two');
         await sleep(300); // allow low-priority idle pre-warm of inactive tabs
         const times = [];
         for (const k of ['codex', 'gemini', 'claude', 'gemini', 'codex', 'claude']) {

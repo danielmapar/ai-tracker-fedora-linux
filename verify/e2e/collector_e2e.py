@@ -1,13 +1,11 @@
 """End-to-end tests of the real collector binary (collector/target/release/agent-usage).
 
 Each test runs it in a throwaway HOME with made-up data:
-  - Claude Code files: login, account, settings, terminal sessions and today's transcripts;
+  - Claude Code files: login, account, settings and today's transcripts;
   - Gemini (Antigravity) files: settings, today's brain transcripts, fake `secret-tool` keyring and
     a local loopback HTTP server mocking Cloud Code `loadCodeAssist`, `retrieveUserQuotaSummary`, and `retrieveUserQuota`;
   - fake `systemctl` / `journalctl` answering from fixture files and recording every call;
-  - a fake Codex background service on the real control-socket path (fake_codex.py), and a fake
-    `codex` for the private fallback;
-  - stand-in processes for the managed Codex service, a stray server, Claude sessions and `agy` sessions.
+  - a local stdio Codex fixture and stand-in Rex processes.
 Nothing touches your real files, services, logins or the network.
 
 Usage: python3 -I verify/e2e/collector_e2e.py [--bin PATH] [--out DIR]
@@ -17,8 +15,6 @@ import base64, hashlib, http.server, json, os, resource, selectors, shutil, sign
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, HERE)
-import fake_codex  # noqa: E402
 
 args = sys.argv[1:]
 PROD_BIN = os.path.join(REPO, "collector/target/release/agent-usage")
@@ -69,29 +65,7 @@ def sleeper_bin():
         fd, path = tempfile.mkstemp(prefix="au-e2e-sleeper.", dir="/tmp")
         os.close(fd)
         rustc = shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc")
-        src = b"""use std::os::unix::net::UnixListener;
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut _listener = None;
-    if std::env::var_os("STANDIN_BIND").is_some() {
-        let mut i = 1;
-        while i < args.len() {
-            let sock = if args[i] == "--listen" && i + 1 < args.len() {
-                args[i + 1].strip_prefix("unix://")
-            } else {
-                args[i].strip_prefix("--listen=unix://")
-            };
-            if let Some(p) = sock {
-                let _ = std::fs::remove_file(p);
-                if let Some(dir) = std::path::Path::new(p).parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                _listener = Some(UnixListener::bind(p).expect("bind stand-in sock"));
-                break;
-            }
-            i += 1;
-        }
-    }
+        src = b"""fn main() {
     loop { std::thread::park(); }
 }
 """
@@ -265,8 +239,6 @@ class Sandbox:
         os.chmod(self.run, 0o700)
         self.codex_cfg = os.path.join(self.root, "codex.json")
         self.codex_log = os.path.join(self.root, "codex-calls.log")
-        # The fake background service runs in this process; the private one in the collector's.
-        os.environ["FAKE_CODEX_CONFIG"], os.environ["FAKE_CODEX_LOG"] = self.codex_cfg, self.codex_log
         self.set_codex({})
         self.gemini_reqs = []
         self.gemini_cfg = {}
@@ -274,8 +246,7 @@ class Sandbox:
         self._fake_tools()
         self._claude_files()
         self._gemini_files()
-        self._journals()
-        self.daemon = None
+        self.units()
         self.rex_srvs = []
 
     def path(self, *p):
@@ -435,38 +406,14 @@ if [ -f "{fx}/systemctl.delay" ]; then sleep "$(cat "{fx}/systemctl.delay")"; fi
 if [ -f "{fx}/systemctl.exit" ]; then exit "$(cat "{fx}/systemctl.exit")"; fi
 case "$*" in
   "--user show "*) cat {fx}/units.txt ;;
-  "is-active sshd") cat {fx}/sshd.txt ;;
   *) exit 1 ;;
 esac
 """)
-        # journalctl: `-o cat` -> recent lines; `-o short-unix` (without --show-cursor) ->
-        # invocation-scoped or recent records; `--show-cursor` / `--after-cursor` -> incremental day log.
         self._script("journalctl", f"""#!/bin/sh
 echo "journalctl $*" >> {calls}
 unit=$3
 if [ -f "{fx}/$unit.delay" ]; then sleep "$(cat "{fx}/$unit.delay")"; fi
 case "$*" in
-  *--after-cursor*)
-    cur=$(echo "$*" | sed 's/.*--after-cursor \\([^ ]*\\).*/\\1/')
-    total=$(wc -l < "{fx}/$unit.unix" 2>/dev/null || echo 0)
-    case $cur in c*) ;; *) exit 1 ;; esac
-    tail -n +$(( ${{cur#c}} + 1 )) "{fx}/$unit.unix" 2>/dev/null
-    echo "-- cursor: c$total" ;;
-  *--show-cursor*)
-    cat "{fx}/$unit.unix" 2>/dev/null
-    echo "-- cursor: c$(wc -l < "{fx}/$unit.unix" 2>/dev/null || echo 0)" ;;
-  *" -o short-unix "*)
-    inv=""
-    for arg in "$@"; do
-      case "$arg" in _SYSTEMD_INVOCATION_ID=*) inv="${{arg#_SYSTEMD_INVOCATION_ID=}}" ;; esac
-    done
-    if [ -n "$inv" ] && [ -f "{fx}/$unit.inv.$inv" ]; then
-      cat "{fx}/$unit.inv.$inv" 2>/dev/null
-    elif [ -f "{fx}/$unit.recent.unix" ]; then
-      cat "{fx}/$unit.recent.unix" 2>/dev/null
-    else
-      cat "{fx}/$unit.cat" 2>/dev/null
-    fi ;;
   *" -o cat "*) cat "{fx}/$unit.cat" 2>/dev/null ;;
 esac
 """)
@@ -508,7 +455,6 @@ case "$*" in "auth status --json") echo '{{"loggedIn": false}}' ;; *) exit 1 ;; 
         self.write(".claude.json", {"oauthAccount": {
             "emailAddress": "user@example.com", "organizationName": "Example Org",
             "organizationRateLimitTier": "default_claude_max_20x"}})
-        self.write(".claude/settings.json", {"remoteControlAtStartup": True})
         # today's transcript: two requests (one logged twice: counted once) + one from yesterday
         def entry(ts, mid, rid, i, o, cw, cr):
             return json.dumps({"type": "assistant", "timestamp": iso(ts), "requestId": rid,
@@ -557,57 +503,11 @@ case "$*" in "auth status --json") echo '{{"loggedIn": false}}' ;; *) exit 1 ;; 
                    json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": iso(t + 5),
                                "input_tokens": 70, "output_tokens": 40, "cache_read_tokens": 200}) + "\n")
 
-    def _journals(self):
-        rc = "claude-remote-control.service"
-        wd = "codex-remote-control.service"
-        gd = "antigravity-cli-daemon.service"
-        with open(os.path.join(self.fx, f"{rc}.cat"), "w") as f:
-            f.write("Remote Control server for my-laptop\n"
-                    "\x1b[32m✔ Connected\x1b[0m · my-laptop · Ready\n"
-                    "Capacity: 2/32\n"
-                    "Refactor auth flow\n"
-                    "Fix flaky tests\n"
-                    "Continue coding in the Claude app or https://claude.ai/code?environment=env_FAKE123\n")
-        drops = [(MIDNIGHT + 3600, 3), (MIDNIGHT + 7200, 14)]
-        with open(os.path.join(self.fx, f"{rc}.unix"), "w") as f:
-            f.write(f"{MIDNIGHT - 100}.000001 my-laptop claude[11]: [23:58:20] Reconnected after 9s\n")  # yesterday
-            for at, secs in drops:
-                f.write(f"{at}.000001 my-laptop claude[11]: status line\n")
-                f.write(f"{at}.500000 my-laptop claude[11]: [x] Reconnected after {secs}s\n")
-        with open(os.path.join(self.fx, f"{wd}.cat"), "w") as f:
-            f.write("Starting codex-remote-control.service...\nbackground service is back\n"
-                    "Finished codex-remote-control.service.\n")
-        with open(os.path.join(self.fx, f"{wd}.unix"), "w") as f:
-            for i, msg in enumerate(["relay status=unknown (miss 1 of 3)", "relay status=unknown (miss 2 of 3)",
-                                     "relay status=unknown (miss 3 of 3)", "restarting background service",
-                                     "connected again"]):
-                f.write(f"{MIDNIGHT + 5000 + i}.000001 my-laptop codex-remote-control-watchdog[22]: {msg}\n")
-                f.write(f"{MIDNIGHT + 5000 + i}.000002 my-laptop systemd[1]: Finished codex-remote-control.service.\n")
-        with open(os.path.join(self.fx, f"{gd}.cat"), "w") as f:
-            f.write("[RemoteControl] Starting Antigravity daemon\n"
-                    "[RemoteControl] Instance name: my-laptop\n"
-                    "\x1b[32m✔ Connected\x1b[0m · https://antigravity.google.com/remote/env_GEMINI1\n")
-        with open(os.path.join(self.fx, f"{gd}.unix"), "w") as f:
-            f.write(f"{MIDNIGHT - 200}.000001 my-laptop agy[44]: [RemoteControl] Reconnected after 8s\n")  # yesterday
-            f.write(f"{MIDNIGHT + 1800}.000001 my-laptop agy[44]: [RemoteControl] Reconnected after 5s\n")
-            f.write(f"{MIDNIGHT + 4000}.000001 my-laptop agy[44]: [RemoteControl] stream disconnected, Reconnecting\n")
-            f.write(f"{MIDNIGHT + 4011}.000001 my-laptop agy[44]: [RemoteControl] Connected\n")
-        self.units(claude=True, timer=True, gemini=True)
-        with open(os.path.join(self.fx, "sshd.txt"), "w") as f:
-            f.write("active\n")
-
-    def units(self, claude=True, claude_inv="inv-claude-1", timer=True, last_ok=True, gemini=True, gemini_inv="inv-gem-1", rex="absent",
+    def units(self, rex="absent",
               rex_pid=0, rex_cg="", rex_exec="", rex_restarts=0, rex_result="success",
               rex_has_socket=True, rex_socket_active=None, rex_socket_file_state="enabled",
               rex_svc_file_state="static", rex_listen=None):
-        inv_line = f"InvocationID={claude_inv}" if (claude and claude_inv) else "InvocationID="
-        ginv_line = f"InvocationID={gemini_inv}" if (gemini and gemini_inv) else "InvocationID="
-        blocks = [
-            f"Id=claude-remote-control.service\nLoadState=loaded\nActiveState={'active' if claude else 'inactive'}\nSubState={'running' if claude else 'dead'}\nActiveEnterTimestamp=@{NOW - 6 * 3600}\nExecMainExitTimestamp=\nResult=success\n{inv_line}",
-            f"Id=codex-remote-control.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\nExecMainExitTimestamp=@{NOW - 40}\nResult={'success' if last_ok else 'exit-code'}",
-            f"Id=codex-remote-control.timer\nLoadState=loaded\nActiveState={'active' if timer else 'inactive'}\nSubState={'waiting' if timer else 'dead'}\nActiveEnterTimestamp=@{NOW - 9 * 3600}\nExecMainExitTimestamp=\nResult=success",
-            f"Id=antigravity-cli-daemon.service\nLoadState=loaded\nActiveState={'active' if gemini else 'inactive'}\nSubState={'running' if gemini else 'dead'}\nActiveEnterTimestamp={'@' + str(NOW - 4 * 3600) if gemini else ''}\nExecMainExitTimestamp=\nResult=success\n{ginv_line}",
-        ]
+        blocks = []
         if rex == "absent":
             blocks.append("Id=rex.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=0")
             blocks.append("Id=rex.socket\nLoadState=not-found\nActiveState=inactive\nSubState=dead")
@@ -656,30 +556,12 @@ case "$*" in "auth status --json") echo '{{"loggedIn": false}}' ;; *) exit 1 ;; 
             srv.close()
         self.rex_srvs = []
 
-    def append_journal(self, unit, lines):
-        with open(os.path.join(self.fx, f"{unit}.unix"), "a") as f:
-            for at, ident, msg in lines:
-                f.write(f"{at}.000001 my-laptop {ident}[33]: {msg}\n")
-
-    def start_daemon(self):
-        self.daemon = fake_codex.serve_socket(self.path(".codex/app-server-control/app-server-control.sock"))
-
-    def stop_daemon(self):
-        if self.daemon:
-            self.daemon.close()
-            os.unlink(self.path(".codex/app-server-control/app-server-control.sock"))
-            self.daemon = None
-
-    def spawn(self, exe_path, *argv, bind=False):
+    def spawn(self, exe_path, *argv):
         """A stand-in process whose /proc exe is `exe_path` and whose exact arguments are `argv`,
         for the collector's process scan."""
         os.makedirs(os.path.dirname(exe_path), exist_ok=True)
         shutil.copy(sleeper_bin(), exe_path)
         env = os.environ.copy()
-        if bind:
-            env["STANDIN_BIND"] = "1"
-        else:
-            env.pop("STANDIN_BIND", None)
         p = subprocess.Popen([exe_path, *argv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=env, start_new_session=True)
         self.procs.append(p)
@@ -788,7 +670,6 @@ case "$*" in "auth status --json") echo '{{"loggedIn": false}}' ;; *) exit 1 ;; 
 
     def close(self):
         self.stop_rex()
-        self.stop_daemon()
         self.gemini_srv.shutdown()
         self.gemini_srv.server_close()
         for p in self.procs:
@@ -822,12 +703,8 @@ def last(frames):
 
 @test("streams: a first frame within 300 ms listing the parts still loading, then a final frame with none")
 def _(sb):
-    sb.start_daemon()
     # OpenAI-backed calls take a while: they must arrive in later frames, not hold up the first.
     sb.set_codex({"slow": {"account/rateLimits/read": 0.3, "account/usage/read": 0.6}})
-    sb.spawn(sb.path(".codex/packages/app-server-daemon/releases/0.0/bin/codex"), "app-server", "--remote-control")
-    sb.spawn(os.path.join(sb.root, "agy-stream/agy"), "--remote-control")
-    time.sleep(0.2)
     frames, first, total = sb.collect("--stream")
     assert "codex.tokens" in frames[0]["pending"], frames[0]["pending"]
     assert total > 0.55, f"whole run {total:.2f} s: the slow call was not waited for"
@@ -837,7 +714,9 @@ def _(sb):
     eq(frames[-1]["pending"], [], "last frame's pending")
     eq(frames[-1]["gemini"]["account"]["plan"], "ultra", "healthy gemini plan in stream")
     eq(len(frames[-1]["gemini"]["usage"]["windows"]), 4, "healthy gemini windows in stream")
-    assert frames[-1]["gemini"]["workers"]["sessions"]["connected"] >= 1, frames[-1]["gemini"]["workers"]["sessions"]
+    for frame in frames:
+        for provider in ("claude", "codex", "gemini"):
+            eq(set(frame[provider]), {"account", "usage", "tokens"}, "provider schema")
     for a, b in zip(frames, frames[1:]):
         assert set(b["pending"]) <= set(a["pending"]), "a part went back to loading"
     if OUT:
@@ -894,66 +773,18 @@ def _(sb):
     eq((t["today_uncached_input"], t["today_output"], t["today_total"]), (110, 220, 110 + 220 + 330 + 4400), "tokens")
 
 
-@test("Claude remote server: state, capacity, session titles and the claude.ai link from its journal")
+@test("Codex stdio account, limits, credits and token totals")
 def _(sb):
-    s = last(sb.collect()[0])["claude"]["workers"]["server"]
-    eq((s["service_active"], s["state"], s["capacity"], s["sessions"], s["link"]),
-       (True, "Connected", "2/32", ["Refactor auth flow", "Fix flaky tests"], "https://claude.ai/code?environment=env_FAKE123"),
-       "server")
-
-
-@test("Claude remote server: today's drops from 'Reconnected after' lines; yesterday's ignored")
-def _(sb):
-    drops = last(sb.collect()[0])["claude"]["workers"]["server"]["drops_today"]
-    eq([d["secs"] for d in drops], [3, 14], "drops")
-
-
-@test("journals are read incrementally: a second run adds only new lines, never counts twice")
-def _(sb):
-    sb.collect()
-    sb.append_journal("claude-remote-control.service", [(NOW - 5, "claude", "[x] Reconnected after 6s")])
-    sb.append_journal("codex-remote-control.service", [(NOW - 4, "codex-remote-control-watchdog", "restarting background service")])
-    sb.append_journal("antigravity-cli-daemon.service", [(NOW - 3, "agy", "[RemoteControl] Reconnected after 4s")])
-    w = last(sb.collect()[0])
-    eq([d["secs"] for d in w["claude"]["workers"]["server"]["drops_today"]], [3, 14, 6], "claude drops after append")
-    eq(w["codex"]["workers"]["watchdog"]["events_today"]["restarts"], 2, "codex restarts after append")
-    eq([d["secs"] for d in w["gemini"]["workers"]["daemon"]["drops_today"]], [5, 11, 4], "gemini drops after append")
-    assert any("--after-cursor" in c for c in sb.calls_log()), "second run did not use the saved cursor"
-
-
-@test("Claude terminal sessions: live ones counted, the one not on Remote Control named")
-def _(sb):
-    a = sb.spawn(os.path.join(sb.root, "procs/claude"), "claude")
-    b = sb.spawn(os.path.join(sb.root, "procs2/claude"), "claude")
-    dead = 4_000_000  # no such pid: ignored
-    sb.write(".claude/sessions/1.json", {"kind": "interactive", "entrypoint": "cli", "pid": a.pid, "bridgeSessionId": "b1", "name": "one"})
-    sb.write(".claude/sessions/2.json", {"kind": "interactive", "entrypoint": "cli", "pid": b.pid, "name": "api-refactor"})
-    sb.write(".claude/sessions/3.json", {"kind": "interactive", "entrypoint": "cli", "pid": dead, "name": "gone"})
-    sb.write(".claude/sessions/4.json", {"kind": "background", "entrypoint": "cli", "pid": a.pid, "name": "bg"})
-    w = last(sb.collect()[0])["claude"]["workers"]
-    eq(
-        w["sessions"],
-        {"total": 2, "connected": 1, "not_connected": ["api-refactor"], "observation": "verified"},
-        "sessions",
-    )
-    eq(w["auto_connect"], True, "auto-connect")
-
-
-@test("Codex via its background service: account, limits, credits, token totals and phone link")
-def _(sb):
-    sb.start_daemon()
     c = last(sb.collect()[0])["codex"]
     eq((c["account"]["email"], c["account"]["plan"]), ("codex-user@example.com", "plus"), "account")
     eq([(w["label"], w["pct"]) for w in c["usage"]["windows"]], [("5-hour", 7), ("Weekly", 11)], "windows")
     eq(c["usage"]["credits"], "500", "credits")
     eq((c["tokens"]["today"], c["tokens"]["last_7_days"], c["tokens"]["lifetime"]),
        (1_000_000, sum(range(1, 8)) * 1_000_000, 1_840_000_000), "tokens")
-    eq(c["workers"]["service"]["relay"], {"status": "connected", "name": "my-laptop", "observation": "verified"}, "relay")
 
 
 @test("Codex token totals fail: the last good totals come back marked stale with typed error")
 def _(sb):
-    sb.start_daemon()
     sb.collect()
     sb.set_codex({"fail": {"account/usage/read": "simulated outage"}})
     t = last(sb.collect()[0])["codex"]["tokens"]
@@ -965,7 +796,6 @@ def _(sb):
 
 @test("Codex limits fail: the last good limits come back marked stale with typed error")
 def _(sb):
-    sb.start_daemon()
     sb.collect()
     sb.set_codex({"fail": {"account/rateLimits/read": "simulated outage"}})
     u = last(sb.collect()[0])["codex"]["usage"]
@@ -973,59 +803,6 @@ def _(sb):
     assert "simulated outage" not in u.get("error", ""), "raw peer error text must not leak"
     eq(u.get("error_code"), "failed", "typed error code")
     eq(len(u["stale"]["windows"]), 2, "saved windows")
-
-
-@test("Codex service not running: a private, short-lived app-server answers instead")
-def _(sb):
-    c = last(sb.collect()[0])["codex"]
-    eq(c["account"]["email"], "codex-user@example.com", "account via private app-server")
-    eq(c["workers"]["service"]["relay"], {"status": "service not running", "observation": "verified"}, "relay")
-    eq((c["workers"]["service"]["running"], c["workers"]["service"]["service_state"]), (False, "stopped"), "running")
-
-
-@test("Codex processes: managed service and ONLY exact control-socket-owning stray server are counted (R2-03)")
-def _(sb):
-    # The scan sees every process of this user, so compare against baseline.
-    base = last(sb.collect()[0])["codex"]["workers"]
-    eq(base["service"]["running"], False, "managed service before the stand-in starts")
-    control_sock = sb.path(".codex/app-server-control/app-server-control.sock")
-    sb.spawn(sb.path(".codex/packages/app-server-daemon/releases/0.0/bin/codex"), "app-server", "--remote-control", "--listen", "unix://")
-    # Unrelated Unix listener MUST NOT count as blocking stray!
-    sb.spawn(os.path.join(sb.root, "elsewhere/codex"), "app-server", "--listen", f"unix://{sb.root}/unrelated.sock", bind=True)
-    # Matching argv WITHOUT owning the control socket MUST NOT count!
-    sb.spawn(os.path.join(sb.root, "nobind/codex"), "app-server", "--listen", f"unix://{control_sock}", bind=False)
-    sb.spawn(os.path.join(sb.root, "proxy/codex"), "app-server", "proxy")
-    time.sleep(0.25)
-    w_no_blocker = last(sb.collect()[0])["codex"]["workers"]
-    eq((w_no_blocker["service"]["running"], w_no_blocker["stray_servers"] - base["stray_servers"]),
-       (True, 0), "unrelated listener and non-owner produce zero blocking strays")
-    assert abs(w_no_blocker["service"]["since"] - NOW) < 120, w_no_blocker["service"]["since"]
-
-    # Genuine blocking stray ACTUALLY bound to $CONTROL_SOCK produces delta == 1!
-    sb.spawn(os.path.join(sb.root, "blocker/codex"), "app-server", "--listen", f"unix://{control_sock}", bind=True)
-    time.sleep(0.25)
-    w = last(sb.collect()[0])["codex"]["workers"]
-    eq(w["stray_servers"] - base["stray_servers"], 1, "genuine control-socket owner counted as 1 stray")
-
-
-@test("Codex watchdog: timer, last run, result, last message and today's restarts and misses")
-def _(sb):
-    sb.units(timer=True, last_ok=False)
-    wd = last(sb.collect()[0])["codex"]["workers"]["watchdog"]
-    eq((wd["timer_active"], wd["last_ok"], wd["last_message"]), (True, False, "background service is back"), "watchdog")
-    eq(wd["last_run"], NOW - 40, "last run")
-    eq((wd["events_today"]["restarts"], wd["events_today"]["relay_misses"]), (1, 3), "today's counts")
-    eq(wd["relay_held_by"], None, "held by")
-
-
-@test("Codex phone link held by Codex Desktop: read from the watchdog's note, ignored once stale")
-def _(sb):
-    held = os.path.join(sb.run, "codex-remote-control-watchdog.held")
-    with open(held, "w") as f:
-        f.write("Codex Desktop\n")
-    eq(last(sb.collect()[0])["codex"]["workers"]["watchdog"]["relay_held_by"], "Codex Desktop", "fresh note")
-    os.utime(held, (NOW - 600, NOW - 600))
-    eq(last(sb.collect()[0])["codex"]["workers"]["watchdog"]["relay_held_by"], None, "stale note")
 
 
 @test("Gemini account, 5-hour + weekly quota windows and G1 credits via retrieveUserQuotaSummary")
@@ -1219,35 +996,6 @@ def _(sb):
        (300, 100, 300 + 100 + 100 + 1700), "gemini tokens")
 
 
-@test("Gemini remote daemon & agy terminal sessions: journal state, drops and /proc session classification")
-def _(sb):
-    base = last(sb.collect()[0])["gemini"]["workers"]["sessions"]
-    sb.spawn(os.path.join(sb.root, "agy1/agy"), "--remote-control")
-    sb.spawn(os.path.join(sb.root, "agy2/agy"), "--model", "models")  # --model value must NOT count as subcommand
-    sb.spawn(os.path.join(sb.root, "agy3/agy"), "models")            # subcommand: ignored
-    sb.spawn(os.path.join(sb.root, "agy4/agy"), "remote-control")    # daemon subcommand: ignored
-    sb.spawn(os.path.join(sb.root, "agy5/agy"), "-p", "summarize")   # headless prompt: ignored
-    time.sleep(0.2)
-    w = last(sb.collect()[0])["gemini"]["workers"]
-    d = w["daemon"]
-    eq((d["service_active"], d["since"], d["state"], d["instance_name"], d["link"]),
-       (True, NOW - 4 * 3600, "Connected", "my-laptop", "https://antigravity.google.com/remote/env_GEMINI1"),
-       "gemini daemon")
-    eq([x["secs"] for x in d["drops_today"]], [5, 11], "gemini drops")
-    s = w["sessions"]
-    eq((s["total"] - base["total"], s["connected"] - base["connected"]), (2, 1), "agy sessions delta")
-
-
-@test("Claude server down, Gemini daemon down and watchdog timer off are reported as such")
-def _(sb):
-    sb.units(claude=False, timer=False, gemini=False)
-    w = last(sb.collect()[0])
-    eq(w["claude"]["workers"]["server"]["service_active"], False, "claude server active")
-    eq(w["codex"]["workers"]["watchdog"]["timer_active"], False, "codex timer active")
-    eq((w["gemini"]["workers"]["daemon"]["service_active"], w["gemini"]["workers"]["daemon"]["since"]),
-       (False, None), "gemini daemon inactive")
-
-
 @test("signed out of Claude Code and Gemini: reported as signed out without leaking stale limits")
 def _(sb):
     sb.collect()  # populate gemini-usage-last.json first
@@ -1264,32 +1012,28 @@ def _(sb):
     assert "stale" not in w["gemini"]["usage"], w["gemini"]["usage"]
 
 
-@test("read-only: only `systemctl show/is-active`, `journalctl` and `secret-tool lookup` reads")
+@test("read-only: only `systemctl show`, `journalctl` and `secret-tool lookup` reads")
 def _(sb):
-    sb.start_daemon()
     sb.collect("--stream")
     calls = sb.calls_log()
     bad = [
         c for c in calls
         if not (
-            c.startswith("systemctl --user show ")
-            or c == "systemctl is-active sshd"
-            or c.startswith("journalctl --user -u ")
+            c.startswith("systemctl --user show rex.service rex.socket -p ")
             or c == "secret-tool lookup service gemini username antigravity"
             or c == "secret-tool lookup service gemini username antigravity-unified"
         )
     ]
     eq(bad, [], "unexpected commands")
     codex = open(sb.codex_log).read()
-    assert "account/usage/read" in codex, "the fake Codex service saw no calls"
+    assert "account/usage/read" in codex, "the fake Codex CLI saw no calls"
     assert "UNEXPECTED" not in codex, codex
     methods = set(codex.split())
-    assert methods <= {"initialize", "account/read", "account/rateLimits/read", "account/usage/read", "remoteControl/status/read"}, methods
+    assert methods <= {"initialize", "account/read", "account/rateLimits/read", "account/usage/read"}, methods
 
 
 @test("secrets: login tokens never reach the output or the cache; cache is private (0700/0600)")
 def _(sb):
-    sb.start_daemon()
     frames, _, _ = sb.collect("--stream")
     blob = json.dumps(frames)
     for secret in (TOKEN, REFRESH, GEMINI_TOKEN, GEMINI_REFRESH):
@@ -1312,27 +1056,30 @@ def _(sb):
     eq(snap["claude"]["account"]["email"], "user@example.com", "saved claude account")
     eq((snap["gemini"]["account"]["email"], snap["gemini"]["account"]["plan"]),
        ("gemini-user@example.com", "ultra"), "saved gemini account")
-    sb2 = frames[-1]
-    eq(snap["codex"]["workers"]["stray_servers"], sb2["codex"]["workers"]["stray_servers"], "saved workers")
+    eq(snap["codex"], frames[-1]["codex"], "saved Codex data")
 
 
-@test("the next run's first frame starts from the saved values of the slow parts (including Gemini plan)")
+@test("reuse saved quotas only after identity resolves")
 def _(sb):
-    sb.start_daemon()
     sb.collect("--stream")
     sb.set_codex({"slow": {"account/usage/read": 1.5}})
     sb.gemini_cfg["delay"] = 0.4
     frames, _, _ = sb.collect("--stream")
     assert "codex.tokens" in frames[0]["pending"], frames[0]["pending"]
     assert "gemini.usage" in frames[0]["pending"], frames[0]["pending"]
-    eq(frames[0]["codex"]["tokens"]["lifetime"], 1_840_000_000, "placeholder from the saved snapshot")
-    eq(frames[0]["gemini"]["account"]["plan"], "ultra", "Frame 1 gemini plan reused from saved snapshot")
-    eq(frames[0]["gemini"]["usage"]["credits"], 500, "Frame 1 gemini usage placeholder from saved snapshot")
+    for f in frames:
+        for provider in ("codex","gemini"):
+            if provider+".account" in f["pending"]:
+                assert f[provider]["usage"] is None
+    codex = next(f["codex"] for f in frames if "codex.account" not in f["pending"] and "codex.tokens" in f["pending"])
+    eq(codex["tokens"]["lifetime"], 1_840_000_000, "verified Codex placeholder")
+    gemini = next(f["gemini"] for f in frames if "gemini.account" not in f["pending"] and "gemini.usage" in f["pending"])
+    eq(gemini["account"]["plan"], "ultra", "verified Gemini plan")
+    eq(gemini["usage"]["credits"], 500, "verified Gemini credits")
 
 
 @test("plain mode (no --stream): one complete JSON object, same data")
 def _(sb):
-    sb.start_daemon()
     frames, _, _ = sb.collect()
     eq(len(frames), 1, "objects printed")
     assert "pending" not in frames[0] or frames[0]["pending"] == [], frames[0].get("pending")
@@ -1612,14 +1359,13 @@ def _(sb):
     stalled.listen(4)
     try:
         sb.units(rex="running", rex_pid=proc.pid, rex_socket_active=False, rex_socket_file_state="masked", rex_svc_file_state="enabled")
-        # Warm journals so all other soft parts finish fast and rex.live is the ONLY slow part:
-        # Frame 1 must emit immediately without waiting for Rex's 50 ms RPC timeout or SOFT_WAIT (60 ms).
-        sb.start_daemon()
+        # Frame 1 may precede even the passive Rex check.
         frames, first, total = sb.collect("--stream", "--offline")
         assert len(frames) >= 2, f"expected passive Frame 1 before stalled rex.live: got {len(frames)} frame(s)"
         assert first < 0.05, f"stalled rex.live delayed Frame 1: {first:.3f}s"
         assert total < 0.35, f"stalled Rex socket delayed collector: {total:.3f}s"
-        eq(frames[0]["rex"]["tailscale"]["state"], "checking", "Frame 1 emits checking while live probe is in flight")
+        passive = next(fr for fr in frames if "rex.passive" not in fr["pending"] and "rex.live" in fr["pending"])
+        eq(passive["rex"]["tailscale"]["state"], "checking", "passive result while live probe is in flight")
         eq(frames[-1]["rex"]["sessions"], None, "stalled RPC degrades cleanly")
         eq(frames[-1]["rex"]["tailscale"]["state"], "unavailable", "failed RPC reports unavailable, not unprobed")
     finally:
@@ -1660,7 +1406,6 @@ def _(sb):
         assert dt < 0.05, f"{flag} took {dt:.3f}s"
     eq(sb.calls_log(), [], "--help/--version must not invoke external commands")
 
-    sb.start_daemon()
     for flags in (("--stream", "--pretty"), ("--pretty", "--stream")):
         lines, _, _ = sb.collect(*flags, raw_lines=True)
         assert len(lines) >= 1, f"no lines for {flags}"
@@ -1729,7 +1474,6 @@ def _(sb):
 
 @test("cross-account isolation: Frame 1 never flashes Account A values after switching to Account B or signing out")
 def _(sb):
-    sb.start_daemon()
     # Populate last-snapshot.json + last-good caches under Account A
     sb.collect("--stream")
 
@@ -1755,7 +1499,7 @@ def _(sb):
     assert len(frames) >= 2, f"expected streamed frames, got {len(frames)}"
     for i, fr in enumerate(frames):
         # Account A had Gemini plan='ultra' & credits=500, and Codex lifetime=1_840_000_000.
-        assert fr["gemini"]["account"].get("plan") != "ultra", f"frame {i} leaked Account A Gemini plan: {fr['gemini']}"
+        assert (fr["gemini"]["account"] or {}).get("plan") != "ultra", f"frame {i} leaked Account A Gemini plan: {fr['gemini']}"
         if isinstance(fr["gemini"]["usage"], dict):
             assert fr["gemini"]["usage"].get("credits") != 500, f"frame {i} leaked Account A Gemini credits"
         if isinstance(fr["codex"]["tokens"], dict):
@@ -1822,9 +1566,8 @@ esac
     assert "stale" not in (frames_fail[-1]["claude"]["usage"] or {}), frames_fail[-1]["claude"]["usage"]
 
 
-@test("delayed local probes (R2-06): 2s secret-tool/systemctl/journal/proc/sessions/tokens ALL emit Frame 1 <= 100 ms")
+@test("delayed local probes (R2-06): 2s secret-tool/systemctl/proc/tokens ALL emit Frame 1 <= 100 ms")
 def _(sb):
-    sb.start_daemon()
     sb.collect("--stream")  # warm snapshot first
 
     def assert_fast_first_frame(label, expected_pending, flags=("--stream", "--offline"), env_extra=None, setup_file=None):
@@ -1854,32 +1597,16 @@ def _(sb):
     eq(f_st[-1]["gemini"]["account"]["email"], "gemini-user@example.com", "final gemini account")
 
     # 2) 2-second delayed systemctl
-    f_sc = assert_fast_first_frame(
+    assert_fast_first_frame(
         "delayed systemctl",
-        ["claude.server"],
+        ["rex.passive"],
         setup_file=os.path.join(sb.fx, "systemctl.delay"),
     )
-    eq(f_sc[-1]["claude"]["workers"]["server"]["service_active"], True, "final server verified")
-
-    # 3) 2-second delayed journalctl
-    assert_fast_first_frame(
-        "delayed journalctl",
-        ["claude.server"],
-        setup_file=os.path.join(sb.fx, "claude-remote-control.service.delay"),
-    )
-
     # 4) 2-second delayed /proc process discovery
     assert_fast_first_frame(
         "delayed proc scan",
-        ["codex.service", "gemini.sessions", "claude.sessions"],
+        ["rex.passive"],
         env_extra={"AGENT_USAGE_TEST_DELAY_PROCS_MS": "2000"},
-    )
-
-    # 5) 2-second delayed Claude session file discovery
-    assert_fast_first_frame(
-        "delayed claude sessions",
-        ["claude.sessions"],
-        env_extra={"AGENT_USAGE_TEST_DELAY_SESSIONS_MS": "2000"},
     )
 
     # 6) 2-second delayed transcript token analysis
@@ -1892,7 +1619,6 @@ def _(sb):
 
 @test("private codex app-server streams early account and limits while usage is delayed 1.2s")
 def _(sb):
-    # Daemon NOT started -> forces private `codex app-server` over stdio!
     sb.set_codex({"slow": {"account/usage/read": 1.2}})
     frames, first, total = sb.collect("--stream")
     assert total >= 1.15, f"expected >= 1.15s total for delayed usage, got {total:.3f}s"
@@ -1910,17 +1636,65 @@ def _(sb):
     eq(frames[-1]["codex"]["tokens"]["lifetime"], 1_840_000_000, "final private tokens loaded")
 
 
-@test("canary redaction & URL hardening: injected secrets/canaries/spoofed links never reach NDJSON, cache, or stderr")
+@test("interrupted Codex transport preserves saved limits for an unanswered request")
 def _(sb):
-    sb.start_daemon()
+    sb.set_codex({})
+    sb.collect("--stream")
+    sb.set_codex({"disconnect_on_method": "account/rateLimits/read"})
+    c = sb.collect("--stream")[0][-1]["codex"]
+    eq(c["usage"]["error_code"], "unavailable", "no limits response before EOF")
+    eq(c["usage"]["stale"]["windows"][0]["pct"], 7, "same-account saved limits")
+
+
+@test("EOF after a Codex response but before identity verification suppresses both live and saved data")
+def _(sb):
+    sb.set_codex({})
+    sb.collect("--stream")
+    for verify_id, part in ((7, "usage"), (8, "tokens")):
+        sb.set_codex({"disconnect_on_id": verify_id})
+        frames, _, _ = sb.collect("--stream")
+        result = frames[-1]["codex"][part]
+        eq(result.get("error_code"), "account_verification_unavailable", "verification interrupted")
+        assert not {"stale", "windows", "today", "lifetime"}.intersection(result), result
+
+
+@test("Codex workspace identity and non-subscription CLI logins")
+def _(sb):
+    acct = {"account": {"type": "chatgpt", "email": "same@example.com", "planType": "promax"},
+            "workspaceRouting": {"chatgptAccountId": "workspace-a"}, "userId": "user-1"}
+    sb.set_codex({"raw_account_result": acct,
+                  "raw_limits_result": {"accountId": "workspace-b", "rateLimits": {"primary": {"usedPercent": 99}}}})
+    c = sb.collect("--stream")[0][-1]["codex"]
+    eq(c["account"]["plan"], "promax", "new plan type")
+    eq(c["usage"].get("error_code"), "account_changed", "mismatched quota workspace")
+    assert "windows" not in c["usage"] and "stale" not in c["usage"]
+    assert c["tokens"]["account_id"] == c["account"]["account_id"]
+    assert "workspace-a" not in json.dumps(c) and "user-1" not in json.dumps(c)
+    for kind in ("amazonBedrock", "gcp", "apiKey"):
+        sb.set_codex({"account": {"type": kind}})
+        c = sb.collect("--stream")[0][-1]["codex"]
+        eq(c["account"]["type"], kind, "recognized login")
+        eq(c["usage"], {"windows": []}, "external credentials have no ChatGPT quota")
+        eq(c["tokens"], None, "no ChatGPT totals")
+
+
+@test("private codex app-server streams tokens while limits are delayed")
+def _(sb):
+    sb.set_codex({"slow": {"account/rateLimits/read": 0.5}})
+    frames, _, _ = sb.collect("--stream")
+    assert any("codex.usage" in fr["pending"] and "codex.tokens" not in fr["pending"]
+               and (fr["codex"]["tokens"] or {}).get("lifetime") == 1_840_000_000 for fr in frames)
+    eq(len(frames[-1]["codex"]["usage"]["windows"]), 2, "final limits loaded")
+
+
+@test("canary redaction: injected secrets/canaries never reach NDJSON, cache, or stderr")
+def _(sb):
     canaries = [
         "CANARY_RPC_SECRET_999",
         "sk-canary-live-12345",
         "ya29.canary_token_888",
         "victim@secret.internal",
         "CANARY_SIG_XYZ",
-        "antigravity.google.com.evil.com",
-        "attacker.com@claude.ai",
     ]
     sb.set_codex({
         "fail": {
@@ -1928,31 +1702,12 @@ def _(sb):
             "account/usage/read": "RPC err sk-canary-live-12345 ya29.canary_token_888",
         }
     })
-    with open(os.path.join(sb.fx, "codex-remote-control.service.cat"), "w") as f:
-        f.write("FATAL CANARY_RPC_SECRET_999 victim@secret.internal\n")
-    with open(os.path.join(sb.fx, "codex-remote-control.service.unix"), "w") as f:
-        f.write(f"{MIDNIGHT + 6000}.000001 my-laptop codex-remote-control-watchdog[22]: crash Bearer CANARY_RPC_SECRET_999 victim@secret.internal\n")
-    with open(os.path.join(sb.fx, "claude-remote-control.service.cat"), "w") as f:
-        f.write(
-            "✔ Connected · my-laptop · Ready\n"
-            "Capacity: 2/32\n"
-            "Investigate Capacity: 0/32 bug\u202E\n"
-            "Continue coding in https://attacker.com@claude.ai/code?environment=env_BAD\n"
-        )
-    with open(os.path.join(sb.fx, "antigravity-cli-daemon.service.cat"), "w") as f:
-        f.write("✔ Connected · https://antigravity.google.com.evil.com/pwn\n")
-
     frames, _, _ = sb.collect("--stream")
     out_blob = json.dumps(frames)
     for c in canaries:
         assert c not in out_blob, f"canary {c!r} leaked to stdout"
         assert c not in sb.last_stderr, f"canary {c!r} leaked to stderr"
     assert "\u202e" not in out_blob.lower(), "BiDi RLO override leaked to stdout"
-
-    # Anchored capacity parser must NOT be fooled by session title
-    eq(frames[-1]["claude"]["workers"]["server"]["capacity"], "2/32", "anchored capacity")
-    eq(frames[-1]["claude"]["workers"]["server"]["link"], None, "userinfo claude link rejected")
-    eq(frames[-1]["gemini"]["workers"]["daemon"]["link"], "https://antigravity.google.com", "spoofed antigravity subdomain rejected")
 
     cache = sb.path(".cache/agent-usage")
     for name in os.listdir(cache):
@@ -1961,27 +1716,14 @@ def _(sb):
             assert c.encode() not in data, f"canary {c!r} leaked to cache file {name}"
 
 
-@test("explicit observation states: failed systemctl, unreadable Gemini journal, and failed keyring never produce false states")
+@test("explicit observation states: failed systemctl, and failed keyring never produce false states")
 def _(sb):
-    # 1) Failed systemctl (exit 1) -> null service_active/timer_active + observation=unavailable (never false stopped)
     with open(os.path.join(sb.fx, "systemctl.exit"), "w") as f:
         f.write("1\n")
     w1 = last(sb.collect("--offline")[0])
     os.unlink(os.path.join(sb.fx, "systemctl.exit"))
-    eq(w1["claude"]["workers"]["server"]["service_active"], None, "claude server active null on systemctl failure")
-    eq(w1["claude"]["workers"]["server"]["observation"], "unavailable", "claude server unavailable")
-    eq(w1["codex"]["workers"]["watchdog"]["timer_active"], None, "codex timer null on systemctl failure")
-    eq(w1["gemini"]["workers"]["daemon"]["service_active"], None, "gemini daemon active null on systemctl failure")
-
-    # 2) Active Gemini daemon with empty journal -> state='Unknown' (NEVER false 'Connected')
-    with open(os.path.join(sb.fx, "antigravity-cli-daemon.service.cat"), "w") as f:
-        f.write("")
-    w2 = last(sb.collect("--offline")[0])
-    eq(w2["gemini"]["workers"]["daemon"]["service_active"], True, "gemini daemon active")
-    eq(w2["gemini"]["workers"]["daemon"]["state"], "Unknown", "missing journal status never reports Connected")
-    eq(w2["gemini"]["workers"]["daemon"]["observation"], "unverified", "missing journal status marked unverified")
-
-    # 3) Failed secret-tool (exit 2) -> observation=unavailable + error (NEVER silent SignedOut)
+    eq(w1["rex"]["observation"], "unavailable", "Rex status unavailable")
+    # Failed secret-tool (exit 2) -> observation=unavailable + error (NEVER silent SignedOut)
     with open(os.path.join(sb.fx, "secret-tool.exit"), "w") as f:
         f.write("2\n")
     w3 = last(sb.collect("--offline")[0])
@@ -1991,583 +1733,21 @@ def _(sb):
     assert "Keyring" in w3["gemini"]["account"].get("error", ""), w3["gemini"]["account"]
 
 
-@test("custom XDG_CACHE_HOME and 100k synthetic journal events stay bounded and accurate")
+@test("custom XDG_CACHE_HOME is private and honored")
 def _(sb):
     custom_xdg = os.path.join(sb.root, "xdg-cache")
-    # Write 100,000 synthetic watchdog events (50k misses + 50k restarts)
-    with open(os.path.join(sb.fx, "codex-remote-control.service.unix"), "w") as f:
-        base = MIDNIGHT + 10
-        lines = []
-        for i in range(50_000):
-            lines.append(f"{base + i}.000001 h codex-remote-control-watchdog[22]: relay status=errored (miss 1 of 3)\n")
-            lines.append(f"{base + i}.000002 h codex-remote-control-watchdog[22]: restarting background service\n")
-        f.writelines(lines)
-
     frames, _, _ = sb.collect("--stream", "--offline", XDG_CACHE_HOME=custom_xdg)
     final = frames[-1]
-    ev = final["codex"]["workers"]["watchdog"]["events_today"]
-    eq((ev["relay_misses"], ev["restarts"]), (50_000, 50_000), "exact 100k journal fold counts")
-    eq(len(ev["recent"]), 40, "recent timeline bounded to 40")
     frame_bytes = len(json.dumps(final).encode("utf-8"))
     assert frame_bytes < 64 * 1024, f"final frame unexpectedly large: {frame_bytes} bytes"
     # Custom XDG_CACHE_HOME was honored (with private 0700 dir)
     cache_dir = os.path.join(custom_xdg, "agent-usage")
     assert os.path.isdir(cache_dir), f"custom XDG_CACHE_HOME not used: {cache_dir}"
     eq(stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700, "custom XDG cache dir 0700")
-    assert os.path.exists(os.path.join(cache_dir, "codex-events-v2.json")), "events cache in custom XDG dir"
-
-
-@test("invocation-bound Claude capacity & separate connectivity/occupancy observation (R2-02, R4-05)")
-def _(sb):
-    rc = "claude-remote-control.service"
-    # 1) Fresh verified-empty 0/32 in current invocation inv-fresh-1 -> both connectivity & occupancy verified
-    sb.units(claude=True, claude_inv="inv-fresh-1")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-1"), "w") as f:
-        f.write(
-            f"{NOW - 60}.000001 my-laptop claude[1]: Remote Control server for my-laptop\n"
-            f"{NOW - 59}.000001 my-laptop claude[1]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 58}.000001 my-laptop claude[1]: Capacity: 0/32\n"
-            f"{NOW - 58}.000002 my-laptop claude[1]: Continue coding in https://claude.ai/code?environment=env_OK1\n"
-        )
-    s1 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s1["capacity"], s1["capacity_verified"], s1["observation"], s1["connectivity_observation"], s1["occupancy_observation"]),
-        ("0/32", True, "verified", "verified", "verified"),
-        "fresh 0/32",
-    )
-
-    # 2) Real journal-observed Reconnecting after old 0/32 (R4-05 / Neon R4-01):
-    #    connectivity stays verified (so UI shows Reconnecting + Restart button!),
-    #    while occupancy_observation is unverified & capacity_verified is False!
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-1"), "a") as f:
-        f.write(f"{NOW - 5}.000001 my-laptop claude[1]: Reconnecting...\n")
-    s2 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s2["state"], s2["capacity_verified"], s2["observation"], s2["connectivity_observation"], s2["occupancy_observation"]),
-        ("Reconnecting", False, "verified", "verified", "unverified"),
-        "real Reconnecting has verified connectivity & unverified occupancy",
-    )
-
-    # 3) New invocation inv-fresh-2 has Connected but NO capacity line -> old 0/32 is NEVER reused!
-    sb.units(claude=True, claude_inv="inv-fresh-2")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-2"), "w") as f:
-        f.write(f"{NOW - 2}.000001 my-laptop claude[2]: ✔ Connected · my-laptop · Ready\n")
-    s3 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s3["capacity"], s3["capacity_verified"], s3["observation"], s3["connectivity_observation"], s3["occupancy_observation"]),
-        (None, False, "verified", "verified", "unverified"),
-        "new invocation does not inherit old 0/32",
-    )
-
-    # 4) Active service with no journal status line -> both connectivity & occupancy unverified
-    sb.units(claude=True, claude_inv="inv-fresh-3")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-3"), "w") as f:
-        f.write("")
-    s4 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s4["state"], s4["observation"], s4["connectivity_observation"], s4["occupancy_observation"]),
-        (None, "unverified", "unverified", "unverified"),
-        "active service without status line is unverified",
-    )
-
-    # 5) R5-05: Session titles containing status keywords after Connected + Capacity MUST stay Connected
-    #    and preserve every session title intact!
-    sb.units(claude=True, claude_inv="inv-fresh-4")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-4"), "w") as f:
-        f.write(
-            f"{NOW - 30}.000001 my-laptop claude[4]: Remote Control server for my-laptop\n"
-            f"{NOW - 29}.000001 my-laptop claude[4]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 28}.000001 my-laptop claude[4]: Capacity: 4/32\n"
-            f"{NOW - 28}.000002 my-laptop claude[4]: Investigate Error handling\n"
-            f"{NOW - 28}.000003 my-laptop claude[4]: Fix Reconnecting loop\n"
-            f"{NOW - 28}.000004 my-laptop claude[4]: Disconnected client retry\n"
-            f"{NOW - 28}.000005 my-laptop claude[4]: Ready for release\n"
-            f"{NOW - 28}.000006 my-laptop claude[4]: Continue coding in https://claude.ai/code?environment=env_OK5\n"
-        )
-    s5 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s5["state"], s5["capacity"], s5["capacity_verified"], s5["observation"], s5["connectivity_observation"], s5["occupancy_observation"]),
-        ("Connected", "4/32", True, "verified", "verified", "verified"),
-        "R5-05 status-word session titles never spoof connectivity state",
-    )
-    eq(
-        s5["sessions"],
-        ["Investigate Error handling", "Fix Reconnecting loop", "Disconnected client retry", "Ready for release"],
-        "R5-05 session titles preserved intact",
-    )
-
-    # 6) R6-07 / Neon R6-N3: Status-shaped session title (`Error: ...`) INSIDE a footer-bounded
-    #    `Capacity: 1/32 ... Continue coding in ...` block MUST stay Connected & preserve title!
-    sb.units(claude=True, claude_inv="inv-fresh-5")
-    inv5_path = os.path.join(sb.fx, f"{rc}.inv.inv-fresh-5")
-    with open(inv5_path, "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[5]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[5]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[5]: Capacity: 1/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[5]: Error: investigate failed deployment\n"
-            f"{NOW - 18}.000003 my-laptop claude[5]: Continue coding in https://claude.ai/code?environment=env_OK7\n"
-        )
-    s6 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s6["state"], s6["capacity"], s6["capacity_verified"], s6["observation"], s6["connectivity_observation"], s6["occupancy_observation"]),
-        ("Connected", "1/32", True, "verified", "verified", "verified"),
-        "R6-07 bounded Error: title stays Connected",
-    )
-    eq(s6["sessions"], ["Error: investigate failed deployment"], "R6-07 Error: title preserved")
-
-    # 7) R6-07: Genuine `Error: ...` OUTSIDE the bounded block IS classified as Error!
-    with open(inv5_path, "a") as f:
-        f.write(f"{NOW - 5}.000001 my-laptop claude[5]: Error: websocket disconnected\n")
-    s7 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s7["state"], s7["capacity_verified"], s7["observation"], s7["connectivity_observation"], s7["occupancy_observation"]),
-        ("Error", False, "verified", "verified", "unverified"),
-        "R6-07 genuine Error outside block classified as Error",
-    )
-
-    # 8) R7-06: Earlier bounded `Capacity: 1/32` block with `"Error: ..."` title followed by a
-    #    newer `Capacity: 0/32` block in the same invocation MUST stay Connected with 0/32!
-    sb.units(claude=True, claude_inv="inv-fresh-6")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-6"), "w") as f:
-        f.write(
-            f"{NOW - 30}.000001 my-laptop claude[6]: Remote Control server for my-laptop\n"
-            f"{NOW - 29}.000001 my-laptop claude[6]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 28}.000001 my-laptop claude[6]: Capacity: 1/32\n"
-            f"{NOW - 28}.000002 my-laptop claude[6]: Error: investigate failed deployment\n"
-            f"{NOW - 28}.000003 my-laptop claude[6]: Continue coding in https://claude.ai/code?environment=env_OK8\n"
-            f"{NOW - 10}.000001 my-laptop claude[6]: Capacity: 0/32\n"
-            f"{NOW - 10}.000002 my-laptop claude[6]: Continue coding in https://claude.ai/code?environment=env_OK8\n"
-        )
-    s8 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s8["state"], s8["capacity"], s8["capacity_verified"], s8["sessions"], s8["observation"], s8["connectivity_observation"], s8["occupancy_observation"]),
-        ("Connected", "0/32", True, [], "verified", "verified", "verified"),
-        "R7-06 earlier bounded Error: title never overwrites Connected after later Capacity: 0/32",
-    )
-
-    # 9) R8-06: Two-session block with `"Starting migration"` + `"Error: investigate deployment"`
-    #    followed by genuine footer and later `Capacity: 0/32` MUST stay Connected (never false Error)!
-    sb.units(claude=True, claude_inv="inv-fresh-7")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-7"), "w") as f:
-        f.write(
-            f"{NOW - 30}.000001 my-laptop claude[7]: Remote Control server for my-laptop\n"
-            f"{NOW - 29}.000001 my-laptop claude[7]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 28}.000001 my-laptop claude[7]: Capacity: 2/32\n"
-            f"{NOW - 28}.000002 my-laptop claude[7]: Starting migration\n"
-            f"{NOW - 28}.000003 my-laptop claude[7]: Error: investigate deployment\n"
-            f"{NOW - 28}.000004 my-laptop claude[7]: Continue coding in https://claude.ai/code?environment=env_OK9\n"
-            f"{NOW - 10}.000001 my-laptop claude[7]: Capacity: 0/32\n"
-            f"{NOW - 10}.000002 my-laptop claude[7]: Continue coding in https://claude.ai/code?environment=env_OK9\n"
-        )
-    s9 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s9["state"], s9["capacity"], s9["capacity_verified"], s9["sessions"], s9["observation"], s9["connectivity_observation"], s9["occupancy_observation"]),
-        ("Connected", "0/32", True, [], "verified", "verified", "verified"),
-        "R8-06 Starting migration + Error: title never breaks bounded interval",
-    )
-
-    # 10) R8-06 active titles: `"Starting migration"` + `"Error: investigate deployment"` kept verbatim!
-    sb.units(claude=True, claude_inv="inv-fresh-8")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-8"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[8]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[8]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[8]: Capacity: 2/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[8]: Starting migration\n"
-            f"{NOW - 18}.000003 my-laptop claude[8]: Error: investigate deployment\n"
-            f"{NOW - 18}.000004 my-laptop claude[8]: Continue coding in https://claude.ai/code?environment=env_OK10\n"
-        )
-    s10 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s10["state"], s10["capacity"], s10["capacity_verified"], s10["sessions"]),
-        ("Connected", "2/32", True, ["Starting migration", "Error: investigate deployment"]),
-        "R8-06 active Starting migration + Error: titles preserved",
-    )
-
-    # 11) R9-06: Session title `"Continue coding the migration"` inside `Capacity: 2/32` MUST NOT
-    #     terminate footer discovery early or let `"Error: investigate deployment"` leak as Error!
-    sb.units(claude=True, claude_inv="inv-fresh-9")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-9"), "w") as f:
-        f.write(
-            f"{NOW - 30}.000001 my-laptop claude[9]: Remote Control server for my-laptop\n"
-            f"{NOW - 29}.000001 my-laptop claude[9]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 28}.000001 my-laptop claude[9]: Capacity: 2/32\n"
-            f"{NOW - 28}.000002 my-laptop claude[9]: Continue coding the migration\n"
-            f"{NOW - 28}.000003 my-laptop claude[9]: Error: investigate deployment\n"
-            f"{NOW - 28}.000004 my-laptop claude[9]: Continue coding in https://claude.ai/code?environment=env_OK9\n"
-            f"{NOW - 10}.000001 my-laptop claude[9]: Capacity: 0/32\n"
-            f"{NOW - 10}.000002 my-laptop claude[9]: Continue coding in https://claude.ai/code?environment=env_OK9\n"
-        )
-    s11 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s11["state"], s11["capacity"], s11["capacity_verified"], s11["sessions"], s11["observation"], s11["connectivity_observation"], s11["occupancy_observation"]),
-        ("Connected", "0/32", True, [], "verified", "verified", "verified"),
-        "R9-06 Continue coding prose title never breaks bounded interval",
-    )
-
-    # 12) R9-06 active titles: `"Continue coding the migration"` + `"Error: investigate deployment"` kept verbatim!
-    sb.units(claude=True, claude_inv="inv-fresh-10")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-10"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[10]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[10]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[10]: Capacity: 2/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[10]: Continue coding the migration\n"
-            f"{NOW - 18}.000003 my-laptop claude[10]: Error: investigate deployment\n"
-            f"{NOW - 18}.000004 my-laptop claude[10]: Continue coding in https://claude.ai/code?environment=env_OK11\n"
-        )
-    s12 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s12["state"], s12["capacity"], s12["capacity_verified"], s12["sessions"]),
-        ("Connected", "2/32", True, ["Continue coding the migration", "Error: investigate deployment"]),
-        "R9-06 active Continue coding prose + Error: titles preserved",
-    )
-
-    # 13) R10-07: Literal session title `"Capacity: 0/32"` inside a footer-bounded `Capacity: 1/32`
-    #     block MUST remain a protected title slot (used == 1, NOT verified 0/32)!
-    sb.units(claude=True, claude_inv="inv-fresh-11")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-11"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[11]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[11]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[11]: Capacity: 1/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[11]: Capacity: 0/32\n"
-            f"{NOW - 18}.000003 my-laptop claude[11]: Continue coding in https://claude.ai/code?environment=env_OK\n"
-        )
-    s13 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s13["state"], s13["capacity"], s13["capacity_verified"], s13["sessions"], s13["link"]),
-        ("Connected", "1/32", True, ["Capacity: 0/32"], "https://claude.ai/code?environment=env_OK"),
-        "R10-07 interior Capacity: 0/32 title stays protected under outer 1/32",
-    )
-
-    # 14) R10-07 ambiguous unclosed conflict: `Capacity: 1/32` followed by `Capacity: 0/32` with NO footer -> unverified!
-    sb.units(claude=True, claude_inv="inv-fresh-12")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-12"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[12]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[12]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[12]: Capacity: 1/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[12]: Capacity: 0/32\n"
-        )
-    s14 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s14["capacity_verified"], s14["occupancy_observation"]),
-        (False, "unverified"),
-        "R10-07 ambiguous unclosed Capacity conflict is never verified 0/32",
-    )
-
-    # 15) R10-04: Claude dashboard links reject extra query params (`&token=CANARY_QUERY`) and ignore title links!
-    sb.units(claude=True, claude_inv="inv-fresh-13")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-13"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[13]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[13]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[13]: Capacity: 1/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[13]: Check https://claude.ai/code?environment=env_TITLE_ONLY\n"
-            f"{NOW - 18}.000003 my-laptop claude[13]: Continue coding in https://claude.ai/code?environment=env_OK&token=CANARY_QUERY\n"
-        )
-    sb.start_daemon()
-    frames_15, _, _ = sb.collect("--stream")
-    s15 = frames_15[-1]["claude"]["workers"]["server"]
-    eq(s15["link"], None, "R10-04 Claude query-param link & title link both rejected")
-    assert "CANARY_QUERY" not in json.dumps(frames_15), "R10-04 CANARY_QUERY leaked into Claude frames"
-    snap15 = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-    assert b"CANARY_QUERY" not in snap15, "R10-04 CANARY_QUERY leaked into last-snapshot.json"
-
-    # 16) R11-06: Truncated `Capacity: 2/32` with footer-shaped title (`env_TITLE`) + `Capacity: 0/32`
-    #     title MUST stay ambiguous/unverified (NEVER verified 0/32!) and MUST NOT emit `env_TITLE`!
-    sb.units(claude=True, claude_inv="inv-fresh-14")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-14"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[14]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[14]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[14]: Capacity: 2/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[14]: Continue coding in https://claude.ai/code?environment=env_TITLE\n"
-            f"{NOW - 18}.000003 my-laptop claude[14]: Capacity: 0/32\n"
-        )
-    s16 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s16["capacity_verified"], s16["occupancy_observation"], s16["link"]),
-        (False, "unverified", None),
-        "R11-06 ambiguous truncated block with footer-shaped + 0/32 titles never verifies 0/32 or leaks title link",
-    )
-
-    # 17) R12-05: Truncated `Capacity: 2/32` with `Notes` + footer-shaped title (`env_TITLE`) at slot 2
-    #     (no real daemon footer at exact slot 3) MUST stay ambiguous/unverified and NEVER emit `env_TITLE`!
-    sb.units(claude=True, claude_inv="inv-fresh-15")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-15"), "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[15]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[15]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[15]: Capacity: 2/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[15]: Notes\n"
-            f"{NOW - 18}.000003 my-laptop claude[15]: Continue coding in https://claude.ai/code?environment=env_TITLE\n"
-        )
-    s17 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s17["state"], s17["connectivity_observation"], s17["capacity_verified"], s17["occupancy_observation"], s17["link"]),
-        ("Connected", "verified", False, "unverified", None),
-        "R12-05 truncated 2/32 block with short footer in slot 2 stays unverified and never emits title link",
-    )
-
-    # 18) R13-04 (a): Without invocation filtering, a declared session title starting with
-    #     `"Remote Control server for "` MUST NOT forge a start boundary or expose a footer-shaped title link!
-    with open(os.path.join(sb.fx, "units.txt"), "w") as f:
-        f.write(
-            f"Id={rc}\nLoadState=loaded\nActiveState=active\nSubState=running\n"
-            f"ActiveEnterTimestamp=@{NOW - 30}\nInvocationID=\n"
-        )
-    recent_rc = os.path.join(sb.fx, f"{rc}.recent.unix")
-    with open(recent_rc, "w") as f:
-        f.write(
-            f"{NOW - 20}.000001 my-laptop claude[16]: Remote Control server for my-laptop\n"
-            f"{NOW - 19}.000001 my-laptop claude[16]: ✔ Connected · my-laptop · Ready\n"
-            f"{NOW - 18}.000001 my-laptop claude[16]: Capacity: 2/32\n"
-            f"{NOW - 18}.000002 my-laptop claude[16]: Remote Control server for my-laptop (debug)\n"
-            f"{NOW - 18}.000003 my-laptop claude[16]: Continue coding in https://claude.ai/code?environment=env_SPOOF\n"
-            f"{NOW - 18}.000004 my-laptop claude[16]: Continue coding in https://claude.ai/code?environment=env_REAL\n"
-        )
-    s18 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s18["state"], s18["capacity"], s18["capacity_verified"], s18["link"]),
-        ("Connected", "2/32", True, "https://claude.ai/code?environment=env_REAL"),
-        "R13-04(a) unscoped spoofed start title inside block never leaks env_SPOOF",
-    )
-
-    # 19) R13-04 & R14-04: `Capacity: 65/65` (> MAX_VERIFIED_CAPACITY=64) MUST NEVER certify as
-    #     verified or extract any link (even with a 66th-slot footer!), while `Capacity: 64/64`
-    #     with a genuine 65th-slot footer verifies cleanly!
-    sb.units(claude=True, claude_inv="inv-fresh-65")
-    lines65 = [
-        f"{NOW - 20}.000001 my-laptop claude[17]: Remote Control server for my-laptop\n",
-        f"{NOW - 19}.000001 my-laptop claude[17]: ✔ Connected · my-laptop · Ready\n",
-        f"{NOW - 18}.000001 my-laptop claude[17]: Capacity: 65/65\n",
-    ] + [
-        f"{NOW - 18}.{idx + 2:06d} my-laptop claude[17]: Session {idx}\n" for idx in range(1, 65)
-    ] + [
-        f"{NOW - 18}.000090 my-laptop claude[17]: Continue coding in https://claude.ai/code?environment=env_TITLE_65\n",
-    ]
-    inv65_path = os.path.join(sb.fx, f"{rc}.inv.inv-fresh-65")
-    with open(inv65_path, "w") as f:
-        f.write("".join(lines65))
-    s19_trunc = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s19_trunc["capacity_verified"], s19_trunc["occupancy_observation"], s19_trunc["link"]),
-        (False, "unverified", None),
-        "R13-04(b) Capacity 65/65 truncated at footer-shaped 65th title stays unverified with no link",
-    )
-    with open(inv65_path, "a") as f:
-        f.write(f"{NOW - 18}.000091 my-laptop claude[17]: Continue coding in https://claude.ai/code?environment=env_REAL_65\n")
-    s19_full = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s19_full["capacity_verified"], s19_full["occupancy_observation"], s19_full["link"]),
-        (False, "unverified", None),
-        "R14-04 Capacity 65/65 (> MAX_VERIFIED_CAPACITY=64) never verifies or extracts link",
-    )
-
-    # 19b) Positive control: `Capacity: 64/64` (<= MAX_VERIFIED_CAPACITY) with real 65th footer verifies cleanly!
-    sb.units(claude=True, claude_inv="inv-fresh-64")
-    lines64 = [
-        f"{NOW - 20}.000001 my-laptop claude[18]: Remote Control server for my-laptop\n",
-        f"{NOW - 19}.000001 my-laptop claude[18]: ✔ Connected · my-laptop · Ready\n",
-        f"{NOW - 18}.000001 my-laptop claude[18]: Capacity: 64/64\n",
-    ] + [
-        f"{NOW - 18}.{idx + 2:06d} my-laptop claude[18]: Session {idx}\n" for idx in range(1, 65)
-    ] + [
-        f"{NOW - 18}.000091 my-laptop claude[18]: Continue coding in https://claude.ai/code?environment=env_REAL_64\n",
-    ]
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-fresh-64"), "w") as f:
-        f.write("".join(lines64))
-    s19_64 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s19_64["capacity"], s19_64["capacity_verified"], s19_64["link"], len(s19_64["sessions"])),
-        ("64/64", True, "https://claude.ai/code?environment=env_REAL_64", 64),
-        "R14-04 Capacity 64/64 with genuine 65th footer verifies cleanly",
-    )
-
-    # 20) R14-04: Truncated journal tail (>= 200 records where top records are orphaned titles of a
-    #     clipped block mimicking Connected + Capacity: 0/32 + dashboard footer) MUST fail closed!
-    sb.units(claude=True, claude_inv="inv-trunc-200")
-    trunc200 = [
-        f"{NOW - 18}.{idx:06d} my-laptop claude[19]: Orphaned title {idx}\n" for idx in range(1, 77)
-    ] + [
-        f"{NOW - 18}.000077 my-laptop claude[19]: ✔ Connected · my-laptop · Ready\n",
-        f"{NOW - 18}.000078 my-laptop claude[19]: Capacity: 0/32\n",
-        f"{NOW - 18}.000079 my-laptop claude[19]: Continue coding in https://claude.ai/code?environment=env_SPOOF_TRUNC\n",
-    ] + [
-        f"{NOW - 18}.{idx:06d} my-laptop claude[19]: Tail filler {idx}\n" for idx in range(80, 205)
-    ]
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-trunc-200"), "w") as f:
-        f.write("".join(trunc200))
-    s20 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s20["capacity_verified"], s20["occupancy_observation"], s20["link"]),
-        (False, "unverified", None),
-        "R14-04 truncated 200-record tail danger zone never verifies spoofed 0/32 or leaks link",
-    )
-    assert any("-n 200" in c for c in sb.calls_log()), "R14-04 collector must fetch bounded -n 200 Claude tail"
-
-    # 21) R15-04: 200 raw timestamped records including an empty timestamped record yield 199
-    #     filtered entries (< 200), yet raw_record_count == 200 MUST still activate the truncation
-    #     danger zone and block spoofed leading records + link!
-    sb.units(claude=True, claude_inv="inv-trunc-empty-200")
-    trunc_empty_200 = [
-        f"{NOW - 18}.000001 my-laptop claude[20]: ✔ Connected · my-laptop · Ready\n",
-        f"{NOW - 18}.000002 my-laptop claude[20]: Capacity: 0/32\n",
-        f"{NOW - 18}.000003 my-laptop claude[20]: Continue coding in https://claude.ai/code?environment=env_EMPTY_TRUNC\n",
-        f"{NOW - 18}.000004 my-laptop claude[20]: \n",
-    ] + [
-        f"{NOW - 18}.{idx:06d} my-laptop claude[20]: Heartbeat filler {idx}\n" for idx in range(5, 201)
-    ]
-    eq(len(trunc_empty_200), 200, "R15-04 fixture must emit exactly 200 raw timestamped records")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-trunc-empty-200"), "w") as f:
-        f.write("".join(trunc_empty_200))
-    s21 = last(sb.collect("--offline")[0])["claude"]["workers"]["server"]
-    eq(
-        (s21["capacity_verified"], s21["occupancy_observation"], s21["link"]),
-        (False, "unverified", None),
-        "R15-04 200 raw records (199 filtered) MUST activate truncation danger zone and block spoofed link",
-    )
-
-
-@test("strict holder allowlist & legacy/poisoned event cache reclassification (R2-04)")
-def _(sb):
-    canaries = [
-        "CANARY_HELD_FILE_111",
-        "CANARY_JOURNAL_HOLDER_222",
-        "CANARY_LEGACY_CACHE_333",
-        "CANARY_V2_CACHE_444",
-    ]
-    # Poison .held file, journal holder message, legacy v1 cache, and tampered v2 cache!
-    with open(os.path.join(sb.run, "codex-remote-control-watchdog.held"), "w") as f:
-        f.write("CANARY_HELD_FILE_111\n")
-    with open(os.path.join(sb.fx, "codex-remote-control.service.cat"), "w") as f:
-        f.write("phone link held by CANARY_JOURNAL_HOLDER_222 on this computer; not restarting\n")
-    with open(os.path.join(sb.fx, "codex-remote-control.service.unix"), "w") as f:
-        f.write(f"{MIDNIGHT + 7000}.000001 h codex-remote-control-watchdog[22]: phone link held by CANARY_JOURNAL_HOLDER_222 on this computer; not restarting\n")
-    sb.write(".cache/agent-usage/codex-events-v1.json", {
-        "day": MIDNIGHT, "cursor": "c1",
-        "state": {"restarts": 0, "relay_misses": 0, "recent": [{"at": MIDNIGHT + 10, "kind": "held", "msg": "phone link held by CANARY_LEGACY_CACHE_333 on this computer; not restarting"}]},
-    }, 0o600)
-    sb.write(".cache/agent-usage/codex-events-v2.json", {
-        "day": MIDNIGHT, "cursor": "c1",
-        "state": {"restarts": 0, "relay_misses": 0, "recent": [{"at": MIDNIGHT + 10, "kind": "held", "msg": "phone link held by CANARY_V2_CACHE_444 on this computer; not restarting"}]},
-    }, 0o600)
-
-    frames, _, _ = sb.collect("--stream")
-    wd = frames[-1]["codex"]["workers"]["watchdog"]
-    eq(wd["relay_held_by"], "another Codex app", "canary held file collapses to allowlisted generic name")
-    eq(wd["last_message"], "phone link held by another Codex app on this computer; not restarting", "canary journal holder collapses")
-
-    out_blob = json.dumps(frames)
-    for c in canaries:
-        assert c not in out_blob, f"canary {c!r} leaked to NDJSON"
-        assert c not in sb.last_stderr, f"canary {c!r} leaked to stderr"
-    for fname in ("last-snapshot.json", "codex-events-v2.json"):
-        data = open(sb.path(".cache/agent-usage", fname), "rb").read()
-        for c in canaries:
-            assert c.encode() not in data, f"canary {c!r} leaked to {fname}"
-
-
-@test("Gemini daemon honest & invocation-scoped state (R2-13, R7-07): stale Connected & Ready instance name stay Unknown/unverified")
-def _(sb):
-    gd = "antigravity-cli-daemon.service"
-    # 1) Language server listening alone -> Unknown / unverified
-    with open(os.path.join(sb.fx, f"{gd}.cat"), "w") as f:
-        f.write("Language server listening on 127.0.0.1:41234\n")
-    d = last(sb.collect("--offline")[0])["gemini"]["workers"]["daemon"]
-    eq((d["service_active"], d["state"], d["observation"]), (True, "Unknown", "unverified"), "listening alone is never Connected")
-
-    # 2) R7-07: Prior startup's Connected followed by fresh startup + Instance name containing "Ready"
-    #    with NO new status line -> MUST stay Unknown / unverified (and keep Instance name)!
-    with open(os.path.join(sb.fx, f"{gd}.cat"), "w") as f:
-        f.write(
-            "[RemoteControl] Starting Antigravity daemon\n"
-            "✔ Connected · https://antigravity.google.com/remote/env_OLD\n"
-            "[RemoteControl] Starting Antigravity daemon\n"
-            "[RemoteControl] Instance name: Ready-Workstation\n"
-        )
-    d2 = last(sb.collect("--offline")[0])["gemini"]["workers"]["daemon"]
-    eq(
-        (d2["state"], d2["observation"], d2["instance_name"]),
-        ("Unknown", "unverified", "Ready-Workstation"),
-        "R7-07 stale Connected & Ready instance name stay Unknown/unverified",
-    )
-
-    # 3) R7-07: Invocation-scoped journal for a fresh invocation with no status yet -> Unknown / unverified
-    sb.units(gemini=True, gemini_inv="inv-gem-fresh")
-    with open(os.path.join(sb.fx, f"{gd}.inv.inv-gem-fresh"), "w") as f:
-        f.write(f"{NOW - 5}.000001 my-laptop agy[99]: [RemoteControl] Starting Antigravity daemon\n")
-    d3 = last(sb.collect("--offline")[0])["gemini"]["workers"]["daemon"]
-    eq((d3["state"], d3["observation"]), ("Unknown", "unverified"), "R7-07 fresh invocation without status stays unverified")
-
-    # 4) R8-07: Unscoped fallback (InvocationID empty) with activation t=200 and stale Connected at t=198
-    #    MUST reject pre-activation status (zero -5s grace!) and emit Unknown / unverified!
-    with open(os.path.join(sb.fx, "units.txt"), "w") as f:
-        f.write(
-            "Id=antigravity-cli-daemon.service\nLoadState=loaded\nActiveState=active\n"
-            "SubState=running\nActiveEnterTimestamp=@200\nInvocationID=\n"
-        )
-    recent_unix = os.path.join(sb.fx, f"{gd}.recent.unix")
-    with open(recent_unix, "w") as f:
-        f.write("198.000001 my-laptop agy[99]: ✔ Connected · https://antigravity.google.com/remote/env_STALE198\n")
-    d4 = last(sb.collect("--offline")[0])["gemini"]["workers"]["daemon"]
-    eq(
-        (d4["state"], d4["observation"], d4["link"]),
-        ("Unknown", "unverified", "https://antigravity.google.com"),
-        "R8-07 unscoped fallback t=198 < since=200 MUST stay Unknown/unverified",
-    )
-
-    # 5) R8-07 positive control: Unscoped fallback with strictly post-activation t=200 >= since=200 IS verified!
-    with open(recent_unix, "w") as f:
-        f.write("200.000001 my-laptop agy[99]: ✔ Connected · https://antigravity.google.com/remote/env_FRESH200\n")
-    d5 = last(sb.collect("--offline")[0])["gemini"]["workers"]["daemon"]
-    eq(
-        (d5["state"], d5["observation"], d5["link"]),
-        ("Connected", "verified", "https://antigravity.google.com/remote/env_FRESH200"),
-        "R8-07 unscoped fallback t=200 >= since=200 verified",
-    )
-
-    # 6) R10-04: Gemini daemon rejects query params (`?token=CANARY_QUERY`) and ignores links in non-status prose!
-    with open(recent_unix, "w") as f:
-        f.write(
-            "200.000001 my-laptop agy[99]: Note https://antigravity.google.com/remote/env_PROSE_ONLY\n"
-            "201.000001 my-laptop agy[99]: ✔ Connected · https://antigravity.google.com/remote/env_OK?token=CANARY_QUERY\n"
-        )
-    sb.start_daemon()
-    frames_g6, _, _ = sb.collect("--stream")
-    d6 = frames_g6[-1]["gemini"]["workers"]["daemon"]
-    eq(
-        (d6["state"], d6["observation"], d6["link"]),
-        ("Connected", "verified", "https://antigravity.google.com"),
-        "R10-04 Gemini query-param link and non-status prose link both rejected",
-    )
-    assert "CANARY_QUERY" not in json.dumps(frames_g6), "R10-04 CANARY_QUERY leaked into Gemini frames"
-    snap_g6 = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-    assert b"CANARY_QUERY" not in snap_g6, "R10-04 CANARY_QUERY leaked into Gemini snapshot"
-
-    # 7) R11-05: Gemini instance_name requires anchored metadata line AND runs full credential redaction!
-    with open(recent_unix, "w") as f:
-        f.write(
-            "200.000001 my-laptop agy[99]: [RemoteControl] Starting Antigravity daemon\n"
-            "201.000001 my-laptop agy[99]: [RemoteControl] Instance name: lab token=CANARY_HOST\n"
-            "202.000001 my-laptop agy[99]: Prose mentioning Instance name: spoofed-host\n"
-            "203.000001 my-laptop agy[99]: [RemoteControl] Connected\n"
-        )
-    frames_g7, _, _ = sb.collect("--stream")
-    d7 = frames_g7[-1]["gemini"]["workers"]["daemon"]
-    inst7 = d7.get("instance_name") or ""
-    assert "lab" in inst7 and "CANARY_HOST" not in inst7 and "spoofed-host" not in inst7, f"R11-05 bad instance_name: {d7}"
-    assert "CANARY_HOST" not in json.dumps(frames_g7), "R11-05 CANARY_HOST leaked into Gemini frames"
-    snap_g7 = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-    assert b"CANARY_HOST" not in snap_g7, "R11-05 CANARY_HOST leaked into Gemini snapshot"
 
 
 @test("per-provider 32-window cap (R13-10) & 1 MiB shared serialization cap (R2-07): bounded, valid JSON, and recovers")
 def _(sb):
-    sb.start_daemon()
     # 1) R13-10: High-cardinality upstream payload (500 custom limits + primary codex) MUST be capped
     #    deterministically to 32 windows preserving primary codex first, with `omitted_windows` set!
     big_limits = {
@@ -2631,199 +1811,8 @@ def _(sb):
     eq(sb.gemini_reqs, [], "production binary MUST send zero requests to loopback override even with synthetic token")
 
 
-@test("complete non-vacuous credential redaction (R3-02..R19-05): all 164 shared corpus canaries + raw 0x9B/0xFF/0xE2 bytes + empty journal records")
+@test("Writable cache rejection")
 def _(sb):
-    # Load ALL 164 shared corpus canaries from verify/redaction-corpus.json and verify NON-VACUOUSLY:
-    # every canary runs in its own uncapped title, journal record (R11-04), or interactive session
-    # slot, asserting BOTH every `must_contain` tag SURVIVES in emitted output AND every `forbidden`
-    # secret is ABSENT from emitted frames, stderr, AND saved last-snapshot.json!
-    corpus_path = os.path.join(REPO, "verify", "redaction-corpus.json")
-    with open(corpus_path, "r", encoding="utf-8") as cf:
-        corpus = json.load(cf)
-    all_items = corpus["canaries"]
-    eq(len(all_items), 164, "expected all 164 shared redaction corpus canaries")
-
-    # Add legacy R3-02..R7-01 extra edge cases with explicit benign tags so nothing is vacuous
-    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJDQU5BUllfSldUIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-    extra_single = [
-        {"name": "r3_json_pw", "input": "x01 " + r'{"password":"CANARY_JSON_PW","passwd":"CANARY_PASSWD"}', "forbidden": ["CANARY_JSON_PW", "CANARY_PASSWD"], "must_contain": ["x01"]},
-        {"name": "r3_cookie", "input": "x02 Cookie: sid=CANARY_COOKIE_1; session=CANARY_COOKIE_2", "forbidden": ["CANARY_COOKIE_1", "CANARY_COOKIE_2"], "must_contain": ["x02"]},
-        {"name": "r3_auth_hdr", "input": "x03 Authorization: Bearer CANARY_BEARER_TOKEN", "forbidden": ["CANARY_BEARER_TOKEN"], "must_contain": ["x03"]},
-        {"name": "r4_proxy_hdr", "input": "x04 Proxy-Authorization: Token CANARY_PROXY", "forbidden": ["CANARY_PROXY"], "must_contain": ["x04"]},
-        {"name": "r4_json_cookie", "input": 'x05 {"err":"Cookie: custom=CANARY_CK"}', "forbidden": ["CANARY_CK"], "must_contain": ["x05"]},
-        {"name": "r4_json_sid", "input": 'x06 {"sid":"TEST_JSON_SID","session":"TEST_JSON_SESSION"}', "forbidden": ["TEST_JSON_SID", "TEST_JSON_SESSION"], "must_contain": ["x06"]},
-        {"name": "r5_unterm_json", "input": 'x07 {"password":"CANARY_LONG', "forbidden": ["CANARY_LONG"], "must_contain": ["x07"]},
-        {"name": "r6_unterm_esc", "input": 'x08 {"password":"ignored\\"CANARY_ESC_TAIL', "forbidden": ["CANARY_ESC_TAIL"], "must_contain": ["x08"]},
-        {"name": "r6_spaced", "input": "x09 password = CANARY_SP_EQ passphrase = CANARY_PP_EQ", "forbidden": ["CANARY_SP_EQ", "CANARY_PP_EQ"], "must_contain": ["x09"]},
-        {"name": "r6_jwt", "input": f"x10 tok {jwt}", "forbidden": ["JDQU5BUllfSldU", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"], "must_contain": ["x10"]},
-    ]
-    extra_multi = [
-        {"name": "r4_multiline_json", "input": 'm01 {\n  "password":\n  "CANARY_MULTI"\n}', "forbidden": ["CANARY_MULTI"], "must_contain": ["m01"]},
-    ]
-
-    single_items = [it for it in all_items if "\n" not in it["input"]] + extra_single
-    multi_items = [it for it in all_items if "\n" in it["input"]] + extra_multi
-
-    # 1) Plant EVERY multiline canary as its own short (< 80 char) interactive Claude session so ZERO
-    #    are truncated away (R9-08 non-vacuous proof!).
-    for idx, it in enumerate(multi_items):
-        proc = sb.spawn(sb.path(f".local/share/claude/versions/2.1.{idx}/claude"))
-        sb.write(f".claude/sessions/{proc.pid}.json", {
-            "pid": proc.pid,
-            "kind": "interactive",
-            "entrypoint": "cli",
-            "name": it["input"],
-        })
-    time.sleep(0.15)
-
-    # 2) Run single-line canaries in batches of <= 20 (< MAX_CLAUDE_SESSIONS=32) through Claude server
-    #    titles + live snapshot saving, verifying EVERY must_contain survives & ZERO forbidden leaks!
-    sb.start_daemon()
-    batch_size = 20
-    for start in range(0, len(single_items), batch_size):
-        batch = single_items[start : start + batch_size]
-        with open(os.path.join(sb.fx, "claude-remote-control.service.cat"), "w") as f:
-            f.write(
-                "Remote Control server for my-laptop\n"
-                "✔ Connected · my-laptop · Ready\n"
-                f"Capacity: {len(batch)}/32\n"
-                + "".join(f"{it['input']}\n" for it in batch)
-                + "Continue coding in https://claude.ai/code?environment=env_OK9\n"
-            )
-        frames, _, _ = sb.collect("--stream")
-        final = frames[-1]
-        server_titles = final["claude"]["workers"]["server"]["sessions"]
-        eq(len(server_titles), len(batch), f"R9-08 batch {start} emitted every title without drop")
-        titles_joined = "\n".join(server_titles)
-        sess_names = "\n".join(final["claude"]["workers"]["sessions"]["not_connected"])
-        live_blob = json.dumps(frames)
-        snap_bytes = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-        snap_obj = json.loads(snap_bytes.decode("utf-8"))
-        snap_titles = "\n".join(snap_obj["claude"]["workers"]["server"]["sessions"])
-        snap_sess = "\n".join(snap_obj["claude"]["workers"]["sessions"]["not_connected"])
-
-        for it in batch:
-            for m in it["must_contain"]:
-                assert m in titles_joined, f"R9-08 single canary {it['name']} dropped tag {m!r} in {server_titles!r}"
-                assert m in snap_titles, f"R9-08 single canary {it['name']} tag {m!r} missing from snapshot"
-            for forb in it["forbidden"]:
-                assert forb not in live_blob, f"R9-01 canary {it['name']} leaked {forb!r} to frames"
-                assert forb not in sb.last_stderr, f"R9-01 canary {it['name']} leaked {forb!r} to stderr"
-                assert forb.encode() not in snap_bytes, f"R9-01 canary {it['name']} leaked {forb!r} to snapshot"
-
-        if start == 0:
-            for it in multi_items:
-                for m in it["must_contain"]:
-                    assert m in sess_names, f"R9-08 multiline canary {it['name']} dropped tag {m!r} in {sess_names!r}"
-                    assert m in snap_sess, f"R9-08 multiline canary {it['name']} tag {m!r} missing from snapshot"
-                for forb in it["forbidden"]:
-                    assert forb not in live_blob, f"R9-01 multiline canary {it['name']} leaked {forb!r} to frames"
-                    assert forb not in sb.last_stderr, f"R9-01 multiline canary {it['name']} leaked {forb!r} to stderr"
-                    assert forb.encode() not in snap_bytes, f"R9-01 multiline canary {it['name']} leaked {forb!r} to snapshot"
-
-    # 3) R11-04: Verify ALL multiline corpus canaries ALSO pass through the real timestamped
-    #    `journalctl -o short-unix` multiline journal path (`parse_journal_records` preserves
-    #    record boundaries + exact indentation until AFTER redaction!).
-    sb.units(claude=True, claude_inv="inv-r11-04-ml")
-    rc = "claude-remote-control.service"
-    ml_lines = [
-        f"{NOW - 30}.000001 my-laptop claude[44]: Remote Control server for my-laptop\n",
-        f"{NOW - 29}.000001 my-laptop claude[44]: ✔ Connected · my-laptop · Ready\n",
-        f"{NOW - 28}.000001 my-laptop claude[44]: Capacity: {len(multi_items)}/32\n",
-    ]
-    for idx, it in enumerate(multi_items):
-        ml_lines.append(f"{NOW - 27}.{idx + 1:06d} my-laptop claude[44]: {it['input']}\n")
-    ml_lines.append(f"{NOW - 26}.000001 my-laptop claude[44]: Continue coding in https://claude.ai/code?environment=env_ML11\n")
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-r11-04-ml"), "w", encoding="utf-8") as f:
-        f.write("".join(ml_lines))
-    frames_ml, _, _ = sb.collect("--stream")
-    ml_titles = frames_ml[-1]["claude"]["workers"]["server"]["sessions"]
-    eq(len(ml_titles), len(multi_items), "R11-04 journal emitted every multiline title")
-    ml_titles_joined = "\n".join(ml_titles)
-    ml_blob = json.dumps(frames_ml)
-    ml_snap_bytes = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-    ml_snap_text = ml_snap_bytes.decode("utf-8")
-    for it in multi_items:
-        for m in it["must_contain"]:
-            assert m in ml_titles_joined, f"R11-04 journal canary {it['name']} dropped tag {m!r} in {ml_titles!r}"
-            assert m in ml_snap_text, f"R11-04 journal canary {it['name']} tag {m!r} missing from snapshot"
-        for forb in it["forbidden"]:
-            assert forb not in ml_blob, f"R11-04 journal canary {it['name']} leaked {forb!r} to frames"
-            assert forb not in sb.last_stderr, f"R11-04 journal canary {it['name']} leaked {forb!r} to stderr"
-            assert forb.encode() not in ml_snap_bytes, f"R11-04 journal canary {it['name']} leaked {forb!r} to snapshot"
-
-    # 4) R12-02 & Neon R13-01 (raw invalid-UTF-8 bytes 0x9B/0x90/0xFF/0xE2-0x9B from subprocess
-    #    stdout) + R12-08 (empty timestamped journal record owns its indented continuation lines):
-    sb.units(claude=True, claude_inv="inv-r12-raw-c1")
-    raw_journal = (
-        f"{NOW - 30}.000001 my-laptop claude[45]: Remote Control server for my-laptop\n".encode("utf-8")
-        + f"{NOW - 29}.000001 my-laptop claude[45]: ✔ Connected · my-laptop · Ready\n".encode("utf-8")
-        + f"{NOW - 28}.000001 my-laptop claude[45]: Capacity: 6/32\n".encode("utf-8")
-        + f"{NOW - 27}.000001 my-laptop claude[45]: r12raw1 ".encode("utf-8")
-        + b"\x9b31msk-ant-api99123456\x9b0m\n"
-        + f"{NOW - 27}.000002 my-laptop claude[45]: r12raw2 ".encode("utf-8")
-        + b"\x90dcs\x07sk-ant-api88654321\n"
-        + f"{NOW - 27}.000003 my-laptop claude[45]: r13ff ".encode("utf-8")
-        + b"\xffsk-ant-api77112233\n"
-        + f"{NOW - 27}.000004 my-laptop claude[45]: r13e2 ".encode("utf-8")
-        + b"\xe2\x9b31msk-ant-api66445566\n"
-        + f"{NOW - 27}.000005 my-laptop claude[45]: r12empty_prev password: |\n".encode("utf-8")
-        + f"{NOW - 27}.000006 my-laptop claude[45]: \n  r12empty_owned password: |\n    CANARY_EMPTY_REC\n".encode("utf-8")
-        + f"{NOW - 26}.000001 my-laptop claude[45]: Continue coding in https://claude.ai/code?environment=env_R12C1\n".encode("utf-8")
-    )
-    with open(os.path.join(sb.fx, f"{rc}.inv.inv-r12-raw-c1"), "wb") as f:
-        f.write(raw_journal)
-    frames_raw, _, _ = sb.collect("--stream")
-    raw_titles = frames_raw[-1]["claude"]["workers"]["server"]["sessions"]
-    eq(len(raw_titles), 6, f"R12-02/R13-01/R12-08 expected 6 distinct titles, got {raw_titles!r}")
-    raw_titles_joined = "\n".join(raw_titles)
-    raw_blob = json.dumps(frames_raw)
-    raw_snap = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-    for tag in ("r12raw1", "r12raw2", "r13ff", "r13e2", "r12empty_prev", "r12empty_owned"):
-        assert tag in raw_titles_joined, f"R12-02/R13-01/R12-08 lost benign tag {tag!r} in {raw_titles!r}"
-    assert "r12empty_owned" in raw_titles[5], f"R12-08 empty timestamped record merged into previous entry: {raw_titles!r}"
-    for secret in ("sk-ant-api99123456", "sk-ant-api88654321", "sk-ant-api77112233", "sk-ant-api66445566", "CANARY_EMPTY_REC"):
-        assert secret not in raw_blob, f"R12-02/R13-01/R12-08 leaked {secret!r} to frames"
-        assert secret not in sb.last_stderr, f"R12-02/R13-01/R12-08 leaked {secret!r} to stderr"
-        assert secret.encode() not in raw_snap, f"R12-02/R13-01/R12-08 leaked {secret!r} to snapshot"
-
-
-@test("typed observation & Codex daemon failure vs stopped separation (R3-04) + writable cache rejection (R3-06)")
-def _(sb):
-    # 1) Managed Codex daemon is running and its control socket exists, but the socket rejects/closes
-    #    immediately (failed connection, NOT stopped service!).
-    sb.spawn(sb.path(".codex/packages/app-server-daemon/releases/0.0/bin/codex"), "app-server", "--remote-control")
-    sock_path = sb.path(".codex/app-server-control/app-server-control.sock")
-    os.makedirs(os.path.dirname(sock_path), exist_ok=True)
-    # Bind a real Unix listener that accepts and immediately closes without WS upgrade (fails daemon RPC)
-    bad_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    bad_srv.bind(sock_path)
-    bad_srv.listen(4)
-    stop_flag = [False]
-
-    def reject_loop():
-        bad_srv.settimeout(0.2)
-        while not stop_flag[0]:
-            try:
-                c, _ = bad_srv.accept()
-                c.close()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-
-    thr = threading.Thread(target=reject_loop, daemon=True)
-    thr.start()
-    time.sleep(0.2)
-    try:
-        # Run without --offline so Codex tries the real failing daemon socket (Claude live limits stays off -> 0 internet calls)
-        w = last(sb.collect("--stream")[0])
-        svc = w["codex"]["workers"]["service"]
-        eq((svc["running"], svc["service_state"]), (True, "running"), "running daemon stays running")
-        assert svc["relay"]["status"] != "service not running", f"failed daemon RPC misclassified as stopped: {svc}"
-        eq(svc["relay"]["status"], "unknown", "failed daemon RPC reports unknown relay")
-        eq(svc["relay"]["observation"], "unavailable", "failed daemon RPC marked unavailable")
-
         # Also test R3-06: same-owner world-writable (0o666) claude-usage-last.json MUST be rejected!
         sb.write(".config/ai-tracker/config.json", {"claude_live_limits": True})
         cache_p = sb.write(".cache/agent-usage/claude-usage-last.json", {
@@ -2840,12 +1829,6 @@ def _(sb):
         os.chmod(cache_p, 0o600)
         w_ok = last(sb.collect("--offline")[0])
         eq(w_ok["claude"]["usage"]["stale"]["windows"][0]["pct"], 77.0, "0600 cache file accepted")
-    finally:
-        stop_flag[0] = True
-        bad_srv.close()
-        thr.join(timeout=2)
-        if os.path.exists(sock_path):
-            os.unlink(sock_path)
 
 
 @test("Rex strict activation-state + parsed Listen= evidence (R3-08): malformed/incomplete Listen never probes")
@@ -2929,7 +1912,6 @@ def _(sb):
 
 @test("malformed Codex RPC {} & Claude CLI missing loggedIn emit observation=unavailable, never verified sign-out (R6-04)")
 def _(sb):
-    sb.start_daemon()
     # 1) Codex account/read returns `{}` (missing `"account"` key) -> observation="unavailable"
     sb.set_codex({"raw_account_result": {}})
     # 2) Claude CLI fallback returns `{}` (missing `"loggedIn"` boolean) -> observation="unavailable"
@@ -2985,29 +1967,10 @@ esac
        (False, "verified"), "R6-04 explicit Claude loggedIn=false is verified sign-out")
 
 
-@test("systemd transitional states (R4-04) & run-start anchored collection_day/collected_at (R4-10)")
+@test("run-start anchored collection_day/collected_at (R4-10)")
 def _(sb):
-    # Part A (R4-04): transitional states activating/deactivating/reloading stay null + exact service_state!
-    with open(os.path.join(sb.fx, "units.txt"), "w") as f:
-        f.write(
-            "Id=claude-remote-control.service\nActiveState=activating\nSubState=start-pre\nInvocationID=inv-act\n\n"
-            "Id=antigravity-cli-daemon.service\nActiveState=deactivating\nSubState=stop-sigterm\n\n"
-            "Id=codex-remote-control.service\nActiveState=active\nSubState=running\n\n"
-            "Id=codex-remote-control.timer\nActiveState=reloading\nSubState=running\n\n"
-            "Id=rex.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n\n"
-            "Id=rex.socket\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n"
-        )
-    w = last(sb.collect("--offline")[0])
-    cs = w["claude"]["workers"]["server"]
-    gd = w["gemini"]["workers"]["daemon"]
-    cw = w["codex"]["workers"]["watchdog"]
-    eq((cs["service_active"], cs["service_state"]), (None, "activating"), "Claude activating never collapses to false")
-    eq((gd["service_active"], gd["service_state"]), (None, "deactivating"), "Gemini deactivating never collapses to false")
-    eq((cw["timer_active"], cw["timer_state"]), (None, "reloading"), "Codex timer reloading never collapses to false")
-
     # Part B (R4-10): collection_day & collected_at are anchored ONCE at run start across all streamed frames + snapshot!
     sb.units()
-    sb.start_daemon()
     sb.set_codex({"slow": {"account/usage/read": 0.25}})
     frames, _, _ = sb.collect("--stream")
     assert len(frames) >= 2, f"expected >= 2 streamed frames, got {len(frames)}"
@@ -3156,11 +2119,10 @@ def _(sb):
     assert "cold" in sb.last_stderr, f"stale shard should trigger clean cold rebuild: {sb.last_stderr}"
 
 
-@test("Codex accountId-only wire & cache alignment (R8-03), Claude sessions dir failures (R8-04), Codex empty relay (R8-05)")
+@test("Codex accountId-only wire & cache alignment (R8-03)")
 def _(sb):
     # 1) R8-03: Codex accountId-only account emits account_id on wire, tags usage/tokens/_meta,
     #    allows same-account stale fallback, and isolates a second accountId!
-    sb.start_daemon()
     sb.set_codex({
         "raw_account_result": {
             "account": {
@@ -3318,90 +2280,35 @@ def _(sb):
     assert "stale" not in w_sh_b["codex"]["tokens"], f"R11-07 Account B inherited Account A tokens: {w_sh_b['codex']['tokens']}"
     eq(w_sh_b["_meta"]["accounts"].get("codex"), "id:acct_b", "R11-07 Account B uses id:acct_b")
 
-    # 2) R8-05: Empty relay status string from daemon -> unknown / unverified (never stopped!)
-    sb.set_codex({"relay": ""})
-    w_rel = last(sb.collect("--stream")[0])["codex"]["workers"]["service"]["relay"]
-    eq((w_rel["status"], w_rel["observation"]), ("unknown", "unverified"), "R8-05 empty relay status is unverified")
-
-    # 3) R8-04: Claude sessions directory PermissionDenied -> unavailable; corrupt JSON -> unverified; absent -> verified
-    sess_dir = sb.path(".claude/sessions")
-    os.makedirs(sess_dir, exist_ok=True)
-    os.chmod(sess_dir, 0o000)
-    try:
-        if os.geteuid() != 0:
-            s_unavail = last(sb.collect("--offline")[0])["claude"]["workers"]["sessions"]
-            eq(s_unavail["observation"], "unavailable", "R8-04 unreadable sessions dir is unavailable")
-    finally:
-        os.chmod(sess_dir, 0o700)
-
-    sb.write(".claude/sessions/corrupt.json", "{not-valid-json")
-    s_unver = last(sb.collect("--offline")[0])["claude"]["workers"]["sessions"]
-    eq(s_unver["observation"], "unverified", "R8-04 corrupt session JSON is unverified")
-
-    shutil.rmtree(sess_dir)
-    s_absent = last(sb.collect("--offline")[0])["claude"]["workers"]["sessions"]
-    eq(
-        s_absent,
-        {"total": 0, "connected": 0, "not_connected": [], "observation": "verified"},
-        "R8-04 missing sessions dir is verified 0",
-    )
-
-
-@test("Round 13 hardening: Codex relay redaction (R12-04), mid-collection account switch (R12-06), 256-char identity (R12-09), Gemini 99.9% precision (R12-11)")
+@test("Codex account changes, identity length and precise Gemini percentages")
 def _(sb):
-    # 1) R12-04: Codex relay serverName runs full credential redaction and status enforces strict allowlist!
-    sb.start_daemon()
-    for bad_name, forbidden in [
-        ("lab token=TEST_HOST_R1204", "TEST_HOST_R1204"),
-        ("lab password: alpha, TEST_TAIL_R1204", "TEST_TAIL_R1204"),
-    ]:
-        sb.set_codex({"relay": "connected", "relayServerName": bad_name})
-        frames_r, _, _ = sb.collect("--stream")
-        rel = frames_r[-1]["codex"]["workers"]["service"]["relay"]
-        eq((rel["status"], rel["observation"]), ("connected", "verified"), "R12-04 valid status stays verified")
-        assert "lab" in (rel.get("name") or ""), f"R12-04 benign relay name prefix lost: {rel}"
-        assert forbidden not in json.dumps(frames_r), f"R12-04 leaked {forbidden!r} to frames"
-        assert forbidden not in sb.last_stderr, f"R12-04 leaked {forbidden!r} to stderr"
-        snap_r = open(sb.path(".cache/agent-usage/last-snapshot.json"), "rb").read()
-        assert forbidden.encode() not in snap_r, f"R12-04 leaked {forbidden!r} to snapshot"
-
-    sb.set_codex({"relay": "connected token=LEAK_STAT_R1204", "relayServerName": "clean-box"})
-    frames_bad_st, _, _ = sb.collect("--stream")
-    rel_bad = frames_bad_st[-1]["codex"]["workers"]["service"]["relay"]
-    eq((rel_bad["status"], rel_bad["observation"]), ("unknown", "unverified"), "R12-04 non-allowlisted relay status rejected")
-    assert "LEAK_STAT_R1204" not in json.dumps(frames_bad_st), "R12-04 leaked injected relay status"
-
     # 2) R12-06: Mid-collection Codex account switch (Account A -> Account B triggered right on
     #    account/rateLimits/read) MUST discard the mismatched limits payload with `account_changed`
-    #    and MUST NOT emit or cache cross-account limits (tested on BOTH daemon WS and private stdio)!
+    #    and MUST NOT emit or cache cross-account limits (tested on stdio)!
     cache_usage = sb.path(".cache/agent-usage/codex-usage-last.json")
-    for mode in ("daemon", "private"):
-        if os.path.exists(cache_usage):
-            os.unlink(cache_usage)
-        if mode == "private":
-            sb.stop_daemon()
-        sb.set_codex({
-            "raw_account_result": {
-                "account": {"type": "chatgpt", "email": "acct-a@example.com", "accountId": "acct_pre_A", "planType": "plus"}
-            },
-            "switch_on_method": "account/rateLimits/read",
-            "switch_to_raw_account": {
-                "account": {"type": "chatgpt", "email": "acct-b@example.com", "accountId": "acct_post_B", "planType": "pro"}
-            },
-            "rateLimits": {
-                "primary": {"usedPercent": 88, "windowDurationMins": 300, "resetsAt": NOW + 3600},
-                "secondary": {"usedPercent": 77, "windowDurationMins": 10080, "resetsAt": NOW + 86400},
-            },
-        })
-        frames_sw, _, _ = sb.collect("--stream")
-        cu = frames_sw[-1]["codex"]["usage"]
-        eq(cu.get("error_code"), "account_changed", f"R12-06 ({mode}) must reject mid-collection account switch: {cu}")
-        assert "windows" not in cu, f"R12-06 ({mode}) leaked mismatched windows: {cu}"
-        assert not os.path.exists(cache_usage), f"R12-06 ({mode}) cached mismatched usage to disk!"
+    if os.path.exists(cache_usage):
+        os.unlink(cache_usage)
+    sb.set_codex({
+        "raw_account_result": {
+            "account": {"type": "chatgpt", "email": "acct-a@example.com", "accountId": "acct_pre_A", "planType": "plus"}
+        },
+        "switch_on_method": "account/rateLimits/read",
+        "switch_to_raw_account": {
+            "account": {"type": "chatgpt", "email": "acct-b@example.com", "accountId": "acct_post_B", "planType": "pro"}
+        },
+        "rateLimits": {
+            "primary": {"usedPercent": 88, "windowDurationMins": 300, "resetsAt": NOW + 3600},
+            "secondary": {"usedPercent": 77, "windowDurationMins": 10080, "resetsAt": NOW + 86400},
+        },
+    })
+    frames_sw, _, _ = sb.collect("--stream")
+    cu = frames_sw[-1]["codex"]["usage"]
+    eq(cu.get("error_code"), "account_changed", f"R12-06 (stdio) must reject mid-collection account switch: {cu}")
+    assert "windows" not in cu, f"R12-06 (stdio) leaked mismatched windows: {cu}"
+    assert not os.path.exists(cache_usage), f"R12-06 (stdio) cached mismatched usage to disk!"
 
     # 3) R12-09: Account identifiers > 256 chars rejected as unavailable; distinct 200-char IDs sharing
     #    a 160-char prefix are preserved in full without truncation and NEVER collide in cache!
-    sb.start_daemon()
     sb.set_codex({
         "raw_account_result": {
             "account": {"type": "chatgpt", "email": None, "accountId": "a" * 260, "planType": "plus"}
@@ -3475,48 +2382,38 @@ def _(sb):
         assert forb.encode() not in meta_snap, f"R13-05 leaked {forb!r} to snapshot"
 
     # 6) R13-07 & Neon R13-05: Post-RPC account/read failure emits `account_verification_unavailable`
-    #    (NOT `account_changed`!) on BOTH daemon WS and private stdio, discards limits, writes ZERO
+    #    (NOT `account_changed`!) on stdio, discards limits, writes ZERO
     #    cache, and uses distinct JSON-RPC IDs (1 initial, 7 limits post-check, 8 usage post-check)!
     id_log_path = os.path.join(sb.root, "codex-ids.log")
-    os.environ["FAKE_CODEX_ID_LOG"] = id_log_path
-    try:
-        for mode in ("daemon", "private"):
-            if os.path.exists(cache_usage):
-                os.unlink(cache_usage)
-            if os.path.exists(id_log_path):
-                os.unlink(id_log_path)
-            if mode == "private":
-                sb.stop_daemon()
-            else:
-                sb.start_daemon()
-            sb.set_codex({
-                "raw_account_result": {
-                    "account": {"type": "chatgpt", "email": "postfail@example.com", "accountId": "acct_postfail", "planType": "plus"}
-                },
-                "fail_account_after_method": "account/rateLimits/read",
-                "rateLimits": {
-                    "primary": {"usedPercent": 66, "windowDurationMins": 300, "resetsAt": NOW + 3600},
-                },
-            })
-            frames_pf, _, _ = sb.collect("--stream", FAKE_CODEX_ID_LOG=id_log_path)
-            cu_pf = frames_pf[-1]["codex"]["usage"]
-            eq(
-                cu_pf.get("error_code"),
-                "account_verification_unavailable",
-                f"R13-07 ({mode}) failed post-read must emit account_verification_unavailable: {cu_pf}",
-            )
-            assert "windows" not in cu_pf, f"R13-07 ({mode}) leaked unverified windows: {cu_pf}"
-            assert not os.path.exists(cache_usage), f"R13-07 ({mode}) cached unverified usage!"
-            id_lines = open(id_log_path, "r").read().splitlines()
-            acct_ids = {line.split(":", 1)[0] for line in id_lines if line.endswith(":account/read")}
-            assert "1" in acct_ids and "7" in acct_ids and "8" in acct_ids, (
-                f"Neon R13-05 ({mode}) expected distinct account/read RPC IDs {{1,7,8}}, got {acct_ids} ({id_lines})"
-            )
-    finally:
-        os.environ.pop("FAKE_CODEX_ID_LOG", None)
+    if os.path.exists(cache_usage):
+        os.unlink(cache_usage)
+    if os.path.exists(id_log_path):
+        os.unlink(id_log_path)
+    sb.set_codex({
+        "raw_account_result": {
+            "account": {"type": "chatgpt", "email": "postfail@example.com", "accountId": "acct_postfail", "planType": "plus"}
+        },
+        "fail_account_after_method": "account/rateLimits/read",
+        "rateLimits": {
+            "primary": {"usedPercent": 66, "windowDurationMins": 300, "resetsAt": NOW + 3600},
+        },
+    })
+    frames_pf, _, _ = sb.collect("--stream", FAKE_CODEX_ID_LOG=id_log_path)
+    cu_pf = frames_pf[-1]["codex"]["usage"]
+    eq(
+        cu_pf.get("error_code"),
+        "account_verification_unavailable",
+        f"R13-07 (stdio) failed post-read must emit account_verification_unavailable: {cu_pf}",
+    )
+    assert "windows" not in cu_pf, f"R13-07 (stdio) leaked unverified windows: {cu_pf}"
+    assert not os.path.exists(cache_usage), f"R13-07 (stdio) cached unverified usage!"
+    id_lines = open(id_log_path, "r").read().splitlines()
+    acct_ids = {line.split(":", 1)[0] for line in id_lines if line.endswith(":account/read")}
+    assert "1" in acct_ids and "7" in acct_ids and "8" in acct_ids, (
+        f"Neon R13-05 (stdio) expected distinct account/read RPC IDs {{1,7,8}}, got {acct_ids} ({id_lines})"
+    )
 
     # 7) R13-06: Untagged account-scoped placeholder in last-snapshot.json MUST NEVER appear in Frame 1!
-    sb.start_daemon()
     sb.set_codex({"slow": {"account/rateLimits/read": 0.25}})
     sb.collect("--stream")
     snap_p = sb.path(".cache/agent-usage/last-snapshot.json")
@@ -3695,7 +2592,6 @@ def _(sb):
 
 @test("Frame 1 latency benchmark (R2-06): 100 warm runs (p95 <= 50 ms) and 100 cold runs (p95 <= 100 ms)")
 def _(sb):
-    sb.start_daemon()
     sb.set_codex({"slow": {"account/usage/read": 0.12}})
     sb.collect("--stream")  # warm caches once
     warm = []

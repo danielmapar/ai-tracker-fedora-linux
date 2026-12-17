@@ -1,5 +1,5 @@
 //! "Tokens today" from local transcripts of Claude Code (`~/.claude/projects/**/*.jsonl`) and
-//! Gemini / Antigravity CLI (`~/.gemini/antigravity-cli/brain/**/transcript.jsonl`), computed
+//! Gemini / Antigravity CLI (`~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`), computed
 //! incrementally with strict cache invalidation and differential cold/warm parity.
 
 mod cache;
@@ -9,7 +9,7 @@ mod scan;
 use crate::cache::cache_dir;
 use cache::{compact_cache, load, Cache};
 use parser::{sum_tok, Spec, CLAUDE_SPEC, GEMINI_SPEC};
-use scan::{prepare_plans, reconcile_files, scan_plans_batched, walk};
+use scan::{prepare_plans, reconcile_files, scan_plans_batched};
 use std::path::Path;
 use std::time::Instant;
 
@@ -67,7 +67,7 @@ fn tokens_today_with_budget(
     let root = h.join(spec.rel_root);
     let root_b = root.as_os_str().as_encoded_bytes().to_vec();
     let mut found = Vec::new();
-    walk(&root, midnight, 4, spec.match_file, &mut found);
+    (spec.discover)(&root, midnight, &mut found);
     let t_walk = t0.elapsed();
 
     let loaded = dir.and_then(|d| load(d, spec)).filter(|c| c.root == root_b);
@@ -107,7 +107,7 @@ fn tokens_today_with_budget(
         rebuild = true;
         c = Cache::empty(&root_b, midnight);
         let mut found2 = Vec::new();
-        walk(&root, midnight, 4, spec.match_file, &mut found2);
+        (spec.discover)(&root, midnight, &mut found2);
         let rec2 = reconcile_files(&mut c, &found2, midnight, &mut dirty);
         let (order2, todo2, mut rb2) = (rec2.order, rec2.todo, rec2.rebuild);
         let plans2 = prepare_plans(&mut c, &todo2, midnight, &mut rb2, &mut dirty);
@@ -216,6 +216,24 @@ mod tests {
         fs::write(
             c2.join("transcript.jsonl"),
             json!({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2025-11-20T02:00:00Z", "input_tokens": 200, "output_tokens": 60, "cache_read_tokens": 300}).to_string() + "\n",
+        )
+        .unwrap();
+
+        // Ignore similarly named user artifacts and links at every level.
+        use std::os::unix::fs::symlink;
+        let brain = dir.join(".gemini/antigravity-cli/brain");
+        fs::copy(
+            c1.join("transcript.jsonl"),
+            brain.join("conv-1/transcript.jsonl"),
+        )
+        .unwrap();
+        symlink(brain.join("conv-1"), brain.join("conv-link")).unwrap();
+        fs::create_dir_all(brain.join("conv-3/.system_generated")).unwrap();
+        symlink(&c1, brain.join("conv-3/.system_generated/logs")).unwrap();
+        fs::create_dir_all(brain.join("conv-4/.system_generated/logs")).unwrap();
+        symlink(
+            c1.join("transcript.jsonl"),
+            brain.join("conv-4/.system_generated/logs/transcript.jsonl"),
         )
         .unwrap();
 

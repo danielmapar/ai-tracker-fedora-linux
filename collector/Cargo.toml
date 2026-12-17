@@ -2,7 +2,7 @@
 name = "agent-usage"
 version = "0.1.0"
 edition = "2021"
-description = "On-demand Claude, Codex and Gemini usage and remote-access status for a GNOME top-bar widget"
+description = "On-demand Claude, Codex and Gemini usage and Rex status for a GNOME top-bar widget"
 license = "MIT"
 repository = "https://github.com/danielmapar/ai-tracker-fedora-linux"
 rust-version = "1.88"
@@ -17,13 +17,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
-# Already in the dependency tree (serde_json, ring): local time zone rules and fast substring search.
+# Already in the dependency tree (serde_json, ring): account fingerprints, local time zone rules and fast substring search.
+ring = "0.17"
 libc = "0.2"
 memchr = "2"
 zeroize = "1"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

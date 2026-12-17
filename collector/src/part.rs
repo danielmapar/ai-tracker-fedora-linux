@@ -218,24 +218,13 @@ pub fn cap_usage_windows(windows: Vec<UsageWindow>) -> CappedWindows {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Part {
     ClaudeAccount,
-    ClaudeServer,
-    ClaudeSessions,
     ClaudeTokens,
-    ClaudeDrops,
     ClaudeUsage,
     CodexAccount,
-    CodexService,
-    CodexRelay,
-    CodexWatchdog,
-    CodexEvents,
-    CodexSsh,
     CodexUsage,
     CodexTokens,
     GeminiAccount,
-    GeminiDaemon,
-    GeminiSessions,
     GeminiTokens,
-    GeminiDrops,
     GeminiUsage,
     RexPassive,
     RexLive,
@@ -246,31 +235,20 @@ impl Part {
     pub const fn key(self) -> &'static str {
         match self {
             Part::ClaudeAccount => "claude.account",
-            Part::ClaudeServer => "claude.server",
-            Part::ClaudeSessions => "claude.sessions",
             Part::ClaudeTokens => "claude.tokens",
-            Part::ClaudeDrops => "claude.drops",
             Part::ClaudeUsage => "claude.usage",
             Part::CodexAccount => "codex.account",
-            Part::CodexService => "codex.service",
-            Part::CodexRelay => "codex.relay",
-            Part::CodexWatchdog => "codex.watchdog",
-            Part::CodexEvents => "codex.events",
-            Part::CodexSsh => "codex.ssh",
             Part::CodexUsage => "codex.usage",
             Part::CodexTokens => "codex.tokens",
             Part::GeminiAccount => "gemini.account",
-            Part::GeminiDaemon => "gemini.daemon",
-            Part::GeminiSessions => "gemini.sessions",
             Part::GeminiTokens => "gemini.tokens",
-            Part::GeminiDrops => "gemini.drops",
             Part::GeminiUsage => "gemini.usage",
             Part::RexPassive => "rex.passive",
             Part::RexLive => "rex.live",
         }
     }
 
-    /// Soft parts are local checks/sockets/journals expected to complete within `SOFT_WAIT` (40 ms).
+    /// Soft parts are local checks expected to complete within `SOFT_WAIT`.
     pub const fn is_soft(self) -> bool {
         !matches!(
             self,
@@ -306,24 +284,13 @@ impl Part {
     pub const fn path(self) -> &'static [&'static str] {
         match self {
             Part::ClaudeAccount => &["claude", "account"],
-            Part::ClaudeServer => &["claude", "workers", "server"],
-            Part::ClaudeSessions => &["claude", "workers", "sessions"],
             Part::ClaudeTokens => &["claude", "tokens"],
-            Part::ClaudeDrops => &["claude", "workers", "server", "drops_today"],
             Part::ClaudeUsage => &["claude", "usage"],
             Part::CodexAccount => &["codex", "account"],
-            Part::CodexService => &["codex", "workers"],
-            Part::CodexRelay => &["codex", "workers", "service", "relay"],
-            Part::CodexWatchdog => &["codex", "workers", "watchdog"],
-            Part::CodexEvents => &["codex", "workers", "watchdog", "events_today"],
-            Part::CodexSsh => &["codex", "workers", "ssh"],
             Part::CodexUsage => &["codex", "usage"],
             Part::CodexTokens => &["codex", "tokens"],
             Part::GeminiAccount => &["gemini", "account"],
-            Part::GeminiDaemon => &["gemini", "workers", "daemon"],
-            Part::GeminiSessions => &["gemini", "workers", "sessions"],
             Part::GeminiTokens => &["gemini", "tokens"],
-            Part::GeminiDrops => &["gemini", "workers", "daemon", "drops_today"],
             Part::GeminiUsage => &["gemini", "usage"],
             Part::RexPassive | Part::RexLive => &["rex"],
         }
@@ -336,97 +303,17 @@ impl Part {
                 json!({ "logged_in": false, "observation": ObservationState::Unavailable, "error": "Account status unavailable" })
             }
             Part::CodexUsage | Part::CodexTokens => codex_unreachable(),
-            Part::CodexRelay => {
-                json!({ "status": "unknown", "observation": ObservationState::Unavailable })
-            }
             Part::GeminiUsage => gemini_unreachable(),
             Part::RexPassive => {
                 json!({ "installed": null, "state": "unreadable", "observation": ObservationState::Unavailable })
-            }
-            Part::ClaudeSessions => {
-                json!({ "total": 0, "connected": 0, "not_connected": [], "observation": ObservationState::Unavailable })
-            }
-            Part::GeminiSessions => {
-                json!({ "total": 0, "connected": 0, "observation": ObservationState::Unavailable })
-            }
-            Part::CodexService => {
-                json!({ "running": null, "service_state": "unavailable", "since": null, "stray_servers": 0, "observation": ObservationState::Unavailable })
             }
             _ => Value::Null,
         }
     }
 
-    /// Apply a completed part into `out`, preserving sibling subfields on partial worker objects.
+    /// Apply a completed part into `out`.
     pub fn apply(self, out: &mut Value, val: Value) {
         match self {
-            Part::ClaudeServer => merge_object_preserving(
-                &mut out["claude"]["workers"]["server"],
-                val,
-                &["drops_today", "drops_count_today", "longest_drop_sec_today"],
-            ),
-            Part::ClaudeDrops => apply_drops_bundle(&mut out["claude"]["workers"]["server"], val),
-            Part::CodexService => {
-                if let Some(obj) = val.as_object() {
-                    if let Some(svc) = out["codex"]["workers"]["service"].as_object_mut() {
-                        if let Some(r) = obj.get("running") {
-                            svc.insert("running".into(), r.clone());
-                            let state_label = match r.as_bool() {
-                                Some(true) => "running",
-                                Some(false) => "stopped",
-                                None => "unavailable",
-                            };
-                            svc.insert("service_state".into(), json!(state_label));
-                        }
-                        if let Some(s) = obj.get("since") {
-                            svc.insert("since".into(), s.clone());
-                        }
-                        if let Some(obs) = obj.get("observation") {
-                            svc.insert("observation".into(), obs.clone());
-                        }
-                        // R3-04: Never let a failed daemon RPC misclassify a running or unknown service as stopped!
-                        if svc.get("running").and_then(Value::as_bool) != Some(false)
-                            && svc
-                                .get("relay")
-                                .and_then(|r| r.get("status"))
-                                .and_then(Value::as_str)
-                                == Some("service not running")
-                        {
-                            svc.insert(
-                                "relay".into(),
-                                json!({ "status": "unknown", "observation": ObservationState::Unavailable }),
-                            );
-                        }
-                    }
-                    if let Some(strays) = obj.get("stray_servers") {
-                        out["codex"]["workers"]["stray_servers"] = strays.clone();
-                    }
-                }
-            }
-            Part::CodexRelay => {
-                let mut relay_val = val;
-                let svc = &out["codex"]["workers"]["service"];
-                let svc_running = svc["running"].as_bool();
-                let svc_pending = svc["service_state"].as_str() == Some("pending");
-                if !svc_pending
-                    && svc_running != Some(false)
-                    && relay_val.get("status").and_then(Value::as_str)
-                        == Some("service not running")
-                {
-                    relay_val = json!({ "status": "unknown", "observation": ObservationState::Unavailable });
-                }
-                set_path(out, self.path(), relay_val);
-            }
-            Part::CodexWatchdog => merge_object_preserving(
-                &mut out["codex"]["workers"]["watchdog"],
-                val,
-                &["events_today", "relay_held_by"],
-            ),
-            Part::GeminiDaemon => merge_object_preserving(
-                &mut out["gemini"]["workers"]["daemon"],
-                val,
-                &["drops_today", "drops_count_today", "longest_drop_sec_today"],
-            ),
-            Part::GeminiDrops => apply_drops_bundle(&mut out["gemini"]["workers"]["daemon"], val),
             Part::GeminiUsage | Part::GeminiAccount => {
                 set_path(out, self.path(), val);
                 sync_gemini_plan(out);
@@ -442,9 +329,9 @@ impl Part {
     ///   reused ONLY when current account identity is ALREADY resolved (not pending) and strictly
     ///   matches `prev`'s verified account identity, and `prev` has no error.
     /// - `Part::CodexTokens` clears `"today"` to `null` across midnight rollover (R2-CODE-3).
-    /// - Machine-local daily parts (`claude.tokens`, `gemini.tokens`, `*.drops`, `codex.events`)
+    /// - Machine-local daily parts (`claude.tokens`, `gemini.tokens`)
     ///   are independent of account identity and reused ONLY when `prev` is from the same local day.
-    /// - Accounts, live service/occupancy states, process discovery, and Rex NEVER reuse disk state.
+    /// - Accounts and Rex NEVER reuse disk state.
     pub fn placeholder_from_prev(
         self,
         out: &Value,
@@ -499,30 +386,7 @@ impl Part {
             return Some(cloned);
         }
 
-        if matches!(self, Part::ClaudeDrops | Part::GeminiDrops) {
-            if !prev_is_same_day(prev, midnight) {
-                return None;
-            }
-            let parent = if self == Part::ClaudeDrops {
-                &prev["claude"]["workers"]["server"]
-            } else {
-                &prev["gemini"]["workers"]["daemon"]
-            };
-            let drops = parent.get("drops_today")?;
-            if drops.is_null() {
-                return None;
-            }
-            return Some(json!({
-                "drops_today": drops,
-                "drops_count_today": parent.get("drops_count_today").cloned().unwrap_or(Value::Null),
-                "longest_drop_sec_today": parent.get("longest_drop_sec_today").cloned().unwrap_or(Value::Null),
-            }));
-        }
-
-        if matches!(
-            self,
-            Part::ClaudeTokens | Part::GeminiTokens | Part::CodexEvents
-        ) {
+        if matches!(self, Part::ClaudeTokens | Part::GeminiTokens) {
             if !prev_is_same_day(prev, midnight) {
                 return None;
             }
@@ -534,26 +398,6 @@ impl Part {
         }
 
         None
-    }
-}
-
-fn apply_drops_bundle(dst: &mut Value, val: Value) {
-    if let Some(obj) = val.as_object() {
-        if obj.contains_key("drops_today") {
-            if let Some(d) = dst.as_object_mut() {
-                d.insert("drops_today".into(), obj["drops_today"].clone());
-                if let Some(c) = obj.get("drops_count_today").filter(|v| !v.is_null()) {
-                    d.insert("drops_count_today".into(), c.clone());
-                }
-                if let Some(l) = obj.get("longest_drop_sec_today").filter(|v| !v.is_null()) {
-                    d.insert("longest_drop_sec_today".into(), l.clone());
-                }
-            }
-            return;
-        }
-    }
-    if let Some(d) = dst.as_object_mut() {
-        d.insert("drops_today".into(), val);
     }
 }
 
@@ -573,24 +417,6 @@ fn prev_is_same_day(prev: &Value, midnight: i64) -> bool {
     prev.get("generated_at")
         .and_then(Value::as_i64)
         .is_some_and(|t| t >= midnight)
-}
-
-fn merge_object_preserving(dst: &mut Value, src: Value, keep: &[&str]) {
-    let Some(src_obj) = src.as_object() else {
-        *dst = src;
-        return;
-    };
-    if !dst.is_object() {
-        *dst = Value::Object(serde_json::Map::new());
-    }
-    if let Some(dst_obj) = dst.as_object_mut() {
-        for (k, v) in src_obj {
-            if keep.contains(&k.as_str()) && dst_obj.get(k).is_some_and(|cur| !cur.is_null()) {
-                continue;
-            }
-            dst_obj.insert(k.clone(), v.clone());
-        }
-    }
 }
 
 /// Mirror verified Gemini plan from `gemini.usage` (live or same-account stale) onto `gemini.account.plan`.
@@ -873,42 +699,5 @@ mod tests {
         assert!(Part::GeminiTokens
             .placeholder_from_prev(&out_bob, &prev, &[Part::GeminiTokens], next_day)
             .is_none());
-    }
-
-    #[test]
-    fn partial_worker_merge_preserves_drops_and_relay() {
-        let mut out = json!({
-            "claude": { "workers": { "server": {} } },
-            "codex": { "workers": { "service": { "relay": { "status": "connected" } }, "stray_servers": 0 } }
-        });
-        Part::ClaudeDrops.apply(
-            &mut out,
-            json!({ "drops_today": [{ "at": 100, "secs": 5 }], "drops_count_today": 201, "longest_drop_sec_today": 600 }),
-        );
-        Part::ClaudeServer.apply(
-            &mut out,
-            json!({ "service_active": true, "state": "Connected", "drops_today": null }),
-        );
-        assert_eq!(out["claude"]["workers"]["server"]["service_active"], true);
-        assert_eq!(
-            out["claude"]["workers"]["server"]["drops_today"][0]["secs"],
-            5
-        );
-        assert_eq!(out["claude"]["workers"]["server"]["drops_count_today"], 201);
-        assert_eq!(
-            out["claude"]["workers"]["server"]["longest_drop_sec_today"],
-            600
-        );
-
-        Part::CodexService.apply(
-            &mut out,
-            json!({ "running": true, "since": 123, "stray_servers": 1, "observation": "verified" }),
-        );
-        assert_eq!(out["codex"]["workers"]["service"]["running"], true);
-        assert_eq!(
-            out["codex"]["workers"]["service"]["relay"]["status"],
-            "connected"
-        );
-        assert_eq!(out["codex"]["workers"]["stray_servers"], 1);
     }
 }

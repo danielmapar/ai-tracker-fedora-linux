@@ -233,7 +233,7 @@ pub fn collect_rex_passive(units: &UnitsSnapshot, ps: &ProcScan) -> (Value, Opti
         restarts,
         adhoc_proc.is_some(),
     );
-    if state == "unreadable" {
+    if state == "unreadable" || !ps.scan_ok {
         return (
             json!({
                 "installed": null,
@@ -499,6 +499,7 @@ mod tests {
         let _listener = UnixListener::bind(&extra).unwrap();
 
         let make_ps = || ProcScan {
+            scan_ok: true,
             rex_servers: vec![RexProc {
                 pid: 4242,
                 deleted: false,
@@ -551,6 +552,10 @@ mod tests {
                 dir.display()
             )),
         };
+        let (unreadable, no_probe) = collect_rex_passive(&valid_units, &ProcScan::default());
+        assert_eq!(unreadable["state"], "unreadable");
+        assert!(unreadable["by_tool"].is_null());
+        assert!(no_probe.is_none());
         let (_, task3) = collect_rex_passive(&valid_units, &make_ps());
         assert!(
             task3.is_some(),

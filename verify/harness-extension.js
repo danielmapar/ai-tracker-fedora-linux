@@ -118,7 +118,7 @@ export default class HarnessExtension extends Extension {
         tab('codex'); await sleep(300); await shotActor('04-stream-frame2-codex', menu());
         await sleep(1300); await shotActor('05-stream-done-codex', menu());
         check(ind._pending.size === 0 && ind._proc === null && !ind._lastError, 'stream completes');
-        tab('claude'); await sleep(900); await shotActor('06-history-claude', menu());
+        tab('claude'); await sleep(900); await shotActor('06-stream-done-claude', menu());
         close(); await sleep(300);
         check(runs() === 1 && readText(`${SC}/runs.log`).includes('--stream'), 'one --stream run per open');
 
@@ -134,7 +134,6 @@ export default class HarnessExtension extends Extension {
         setScenario('apierror'); await allTabs('12-apierror');
         setScenario('many'); await allTabs('13-many');
         setScenario('partial'); await allTabs('14-partial');
-        setScenario('history'); await allTabs('15-history');
         setScenario('codexstale'); open(); await sleep(900); tab('codex'); await sleep(900);
         await shotActor('15c-codex-saved-values', menu());
         check(!!ind._models.codex.tokens?.staleAt && !!ind._models.codex.usage?.staleAt &&
@@ -144,42 +143,9 @@ export default class HarnessExtension extends Extension {
         check(ind._models.claude.account.plan === 'Ultra' &&
               ind._models.claude.usage.windows.map(w => w.label).join() === 'Weekly,Weekly · Fable', 'Ultra plan with its weekly Fable limit');
         close(); await sleep(300);
-        setScenario('codexdesktop'); open(); await sleep(900); tab('codex'); await sleep(900);
-        await shotActor('15e-codex-desktop-holds-link', menu());
-        const svcRow = ind._models.codex.remote.rows.find(r => r.name === 'Background service');
-        check(svcRow?.level === 'ok' && /via Codex Desktop/.test(svcRow?.detail) && !svcRow?.action &&
-              ind._models.codex.level === 'ok', 'phone link held by Codex Desktop: healthy, no restart offered');
-        tab('claude'); await sleep(300); close(); await sleep(300);
         setScenario('claudeoff'); open(); await sleep(1200); await shotActor('15b-claude-limits-off', menu());
         check(ind._models.claude.usage.off === true && ind._models.claude.level === 'ok', 'live Claude limits off: calm notice, no warning');
         close(); await sleep(300);
-
-        // 3. fix buttons (fake systemctl records the commands)
-        setScenario('fixes', 0.2);
-        open(); await sleep(1200); await shotActor('16-fixes-claude', menu());
-        let b = findButton(menu(), /Restart/);
-        check(b !== null, 'Claude tab offers a restart while the server reconnects');
-        b?.emit('clicked', 1); await sleep(200); await shotActor('17-armed', menu());
-        check(/click again/.test(b?.label ?? ''), 'two-step button arms on the first click');
-        check(!readText(`${SC}/actions.log`).includes('restart claude'), 'armed click runs nothing');
-        b?.emit('clicked', 1); await sleep(150); await shotActor('18-working', menu());
-        check(ind._actionBusy === 'claude-restart', 'second click runs the command');
-        await sleep(700); await shotActor('19-done-checking', menu());
-        check(readText(`${SC}/actions.log`).includes(`systemctl --user restart claude-remote-control.service`), 'restart command ran');
-        const before = runs();
-        await sleep(3200); await shotActor('20-rechecked', menu());
-        check(runs() === before + 1, 'exactly one re-check after the fix');
-        tab('codex'); await sleep(900); await shotActor('21-fixes-codex', menu());
-        write(`${SC}/action-fail`, '1');
-        b = findButton(menu(), /Fix now/);
-        b?.emit('clicked', 1); await sleep(150);
-        b?.emit('clicked', 1); await sleep(900); await shotActor('22-fix-failed', menu());
-        check(/failed/.test(ind._status.text) && ind._actionErr?.text.includes('simulated'), 'a failed fix shows in the footer and under its button');
-        GLib.unlink(`${SC}/action-fail`);
-        tab('claude'); await sleep(300);
-        b = findButton(menu(), /Copy link/);
-        b?.emit('clicked', 1); await sleep(150); await shotActor('23-copied', menu());
-        close(); await sleep(400);
 
         // 4. collector dies after the first frame: keep the data, footer warns, nothing stays dim
         setScenario('dies'); open(); await sleep(900); await shotActor('24-died-midway', menu());

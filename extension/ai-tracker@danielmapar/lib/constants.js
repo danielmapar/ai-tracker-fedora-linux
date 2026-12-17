@@ -1,22 +1,9 @@
 // Shared constants for provider tabs, systemd units, health ranks, and account switch scripts.
 // Zero GNOME Shell / Clutter / St dependencies — directly unit-testable under `gjs -m`.
 
-import GLib from 'gi://GLib';
-
-import {HOME} from './format.js';
-
-export const CODEX_BIN = GLib.build_filenamev([HOME, '.local', 'bin', 'codex']);
-export const CODEX_STOP_STRAY_BIN = GLib.build_filenamev([HOME, '.local', 'bin', 'codex-remote-stop-stray']);
-export const AGY_BIN = GLib.build_filenamev([HOME, '.local', 'bin', 'agy']);
-
-export const CLAUDE_UNIT = 'claude-remote-control.service';
-export const CODEX_UNIT = 'codex-remote-control.service';
-export const CODEX_TIMER = 'codex-remote-control.timer';
-export const GEMINI_UNIT = 'antigravity-cli-daemon.service';
 export const REX_UNIT = 'rex.service';
 export const REX_SOCKET = 'rex.socket';
 
-export const PROVIDER_STALE_US = 30 * 1e6; // monotonic age after which provider occupancy counts as stale
 export const CLOCK_TICK_S = 30; // countdown text refresh while the menu is open (no fetching)
 export const DIM = 218; // dimmed refresh opacity keeping every surface >= WCAG AA 4.5:1
 export const REX_DIM = 218;
@@ -43,7 +30,7 @@ export const TABS = [
         key: 'codex', name: 'Codex', iconFile: 'codex-symbolic.svg',
         fallbackIcons: ['utilities-terminal-symbolic'], tool: 'codex', login: ['login'],
         switchScript: switchScript('logout', 'login', 'chatgpt.com'),
-        switchWarning: 'Signs out Codex on this computer (phone access too), then opens sign-in.',
+        switchWarning: 'Signs out Codex on this computer, then opens sign-in.',
     },
     {
         key: 'gemini', name: 'Gemini', iconFile: 'gemini-symbolic.svg',
@@ -65,16 +52,9 @@ export const REX_ICON = {
     fallbackIcons: ['view-dual-symbolic', 'utilities-terminal-symbolic'],
 };
 
-export const SECTIONS = ['banner', 'account', 'limits', 'tokens', 'remote'];
-
-export const REMOTE_PARTS = {
-    claude: ['claude.server', 'claude.sessions', 'claude.drops'],
-    codex: ['codex.service', 'codex.relay', 'codex.watchdog', 'codex.ssh', 'codex.events'],
-    gemini: ['gemini.daemon', 'gemini.sessions', 'gemini.drops'],
-};
+export const SECTIONS = ['banner', 'account', 'limits', 'tokens'];
 
 export const RANK = {ok: 0, idle: 0, warn: 1, bad: 2};
 export const LEVELS = ['ok', 'warn', 'bad', 'idle'];
-export const CHIP_TEXT = {ok: 'Healthy', warn: 'Attention', bad: 'Down', idle: 'Idle'};
 export const worst = levels => levels.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), 'ok');
 export const pctLevel = pct => (pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : 'ok');

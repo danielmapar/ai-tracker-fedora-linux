@@ -280,8 +280,12 @@ export function updateFooter(host, now = nowS()) {
     try {
         s.get_accessible?.()?.set_description?.(accDesc || '');
     } catch {}
-    for (const t of ['busy', 'ok', 'warn'])
-        setClass(s, `au-footer-${t}`, t === tone);
+    // Only the busy label depends on the selected tool. Restyling its
+    // ancestors invalidates every button in the footer on each tab switch.
+    const cls = tone === 'busy' ? 'au-footer-status au-footer-busy au-' + host._tab
+        : tone === 'warn' || tone === 'ok' ? 'au-footer-status au-footer-' + tone : 'au-footer-status';
+    if (s.style_class !== cls)
+        s.style_class = cls;
 }
 
 export function resolveTool(name) {

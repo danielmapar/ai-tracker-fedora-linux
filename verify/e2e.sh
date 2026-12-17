@@ -1,7 +1,7 @@
 #!/bin/sh
 # Widget end-to-end tests: verify/e2e/widget-e2e.js in a sandboxed headless GNOME Shell (see
 # verify/run.sh). Clicks real buttons and checks what is on screen and which commands ran; fake
-# terminals, systemctl and systemd-run only record. Never signs in or out, never opens a browser.
+# terminals and systemctl only record. Never signs in or out, never opens a browser.
 #   sh verify/e2e.sh [folder with extra scenarios, e.g. the real collector's output]
 #   AU_ALLOW_PARTIAL=1 AU_E2E_ONLY='Account|Limits' sh verify/e2e.sh  # diagnostic subset run
 # Output: verify/out-e2e/ (one screenshot per test, e2e-results.json, checks.txt, shell.log).
@@ -159,11 +159,9 @@ PROFILE_SPECS = {
             ("Performance", "visible-paint tab switches"),
             ("Security", "R3-03/R4-02:"),
             ("Limits", "six windows fit"),
-            ("Remote · Claude", "a terminal session not on Remote Control"),
-            ("Remote · Codex", "a stray server"),
             ("Rex", "running: compact dock expands"),
         ],
-        "min_shots": 75,
+        "min_shots": 55,
     },
     "768p": {
         "groups": ("Rex", "Layout", "Keyboard"),

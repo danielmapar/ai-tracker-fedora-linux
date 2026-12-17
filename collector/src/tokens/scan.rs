@@ -10,7 +10,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
 
 /// Read big regions in chunks of this size (aligned to line ends), in parallel.
 const CHUNK: u64 = 1 << 20;
@@ -77,41 +76,56 @@ pub struct ScanSummary {
     pub peak_open_fds: usize,
 }
 
-/// Depth-first walk using `DirEntry::file_type` (`d_type`) before `lstat`. Regular files only.
-pub fn walk(
-    dir: &Path,
-    since: i64,
-    depth: u32,
-    match_file: fn(&Path) -> bool,
-    out: &mut Vec<Found>,
-) {
+fn record(path: PathBuf, md: fs::Metadata, since: i64, out: &mut Vec<Found>) {
+    if md.is_file() {
+        out.push(Found {
+            path,
+            included: md.mtime() >= since,
+            md,
+        });
+    }
+}
+
+// AGY writes one transcript per conversation. Probe the known path directly instead
+// of enumerating all the generated artifacts and log shards in every conversation.
+pub fn gemini_transcripts(root: &Path, since: i64, out: &mut Vec<Found>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let mut path = entry.path();
+        path.push(".system_generated");
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        path.push("logs");
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        path.push("transcript.jsonl");
+        if let Ok(md) = path.symlink_metadata() {
+            record(path, md, since, out);
+        }
+    }
+}
+
+pub fn claude_transcripts(root: &Path, since: i64, out: &mut Vec<Found>) {
+    walk(root, since, 4, out)
+}
+
+fn walk(dir: &Path, since: i64, depth: u32, out: &mut Vec<Found>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            if depth > 0 {
-                walk(&e.path(), since, depth - 1, match_file, out);
+        if ft.is_dir() && depth > 0 {
+            walk(&e.path(), since, depth - 1, out);
+        } else if ft.is_file() && e.file_name().as_bytes().ends_with(b".jsonl") {
+            if let Ok(md) = e.metadata() {
+                record(e.path(), md, since, out);
             }
-        } else if ft.is_file() {
-            let name = e.file_name();
-            if !match_file(Path::new(&name)) {
-                continue;
-            }
-            let Ok(md) = e.metadata() else { continue };
-            if !md.is_file() {
-                continue;
-            }
-            let mtime = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            out.push(Found {
-                path: e.path(),
-                md,
-                included: mtime >= since,
-            });
         }
     }
 }
