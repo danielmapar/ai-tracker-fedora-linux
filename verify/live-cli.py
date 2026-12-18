@@ -3,11 +3,14 @@
 Uses the same live quota settings as AI Tracker. No account identifiers, CLI
 output, usage figures, or error bodies are printed. Separate from test-all.sh.
 """
+from collections import Counter
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -81,6 +84,98 @@ def codex_readings():
             proc.kill()
 
 
+def check_codex_quota(actual, limits):
+    root = limits["rateLimits"]
+    pools = dict(limits.get("rateLimitsByLimitId") or {})
+    main = pools.get("codex", root)
+    if "codex" not in pools and root and root not in pools.values():
+        pools.setdefault(root.get("limitId") or "codex", root)
+    credits = main.get("credits") or {}
+    balance = "unlimited" if credits.get("unlimited") else (
+        credits.get("balance") if credits.get("hasCredits") else None)
+    require(actual["credits"] == balance, "Codex credit balance mismatch")
+    require(actual.get("reset_credits") == (limits.get("rateLimitResetCredits") or {}).get("availableCount"),
+            "Codex available reset count mismatch")
+    require(actual.get("ordinary_usage_allowed") == limits.get("ordinaryUsageAllowed")
+            and actual.get("spend_control_reached") == main.get("spendControlReached")
+            and actual.get("limit_reached") == main.get("rateLimitReachedType"),
+            "Codex permission or limit reason mismatch")
+    expected = []
+    for pool in pools.values():
+        scope = (pool.get("limitName") or pool.get("limitId") or "").strip()
+        suffix = " · " + scope[:24].rstrip() if len(pools) > 1 and scope and scope != "codex" else ""
+        for slot in ("primary", "secondary"):
+            w = pool.get(slot)
+            if w:
+                mins = w.get("windowDurationMins") or 0
+                label = "Usage"
+                if mins == 10080:
+                    label = "Weekly"
+                elif mins > 0:
+                    for length, unit in ((1440, "day"), (60, "hour"), (1, "minute")):
+                        if mins % length == 0:
+                            label = f"{mins // length}-{unit}"
+                            break
+                expected.append((label + suffix, w["usedPercent"], w.get("resetsAt")))
+    spend = main.get("individualLimit")
+    if spend and spend.get("limit") != "unlimited":
+        expected.append(("Spending limit", 100 - spend["remainingPercent"], spend["resetsAt"]))
+    observed = [(w["label"], w["pct"], w["resets_at"]) for w in actual["windows"]]
+    require(Counter(observed) == Counter(expected), "Codex pool, percentage or reset mismatch")
+
+
+def check_claude_quota(usage, reply):
+    # The installed CLI marks local commands explicitly. Never treat a model's
+    # answer or the unrelated session statistics below the quotas as a reading.
+    require(reply.get("local_command") == "usage" and reply.get("num_turns") == 0
+            and not reply.get("is_error"), "Claude /usage did not return a local command")
+    windows = {w["label"]: w for w in usage["windows"]}
+    require(len(windows) == len(usage["windows"]), "duplicate Claude windows")
+    seen = set()
+    for line in reply["result"].splitlines():
+        match = re.fullmatch(r"Current (week|session)(?: \(([^)]+)\))?: (\d+(?:\.\d+)?)% used"
+                             r"(?: · day [1-7] of 7)?(?: · resets (.+) \(([^)]+)\))?", line.strip())
+        if not match:
+            require(not line.startswith(("Current week", "Current session")), "unsupported Claude window")
+            continue
+        cadence, scope, pct, when, zone = match.groups()
+        label = "Weekly" if cadence == "week" else "5-hour"
+        if scope and scope != "all models":
+            label += " · " + scope
+        require(label in windows and label not in seen, "unrecognized or duplicate Claude quota")
+        seen.add(label)
+        w = windows[label]
+        require(abs(float(pct) - w["pct"]) <= 0.5, "Claude percentage mismatch")
+        if when:
+            require(w["resets_at"], "missing Claude reset")
+            reset = datetime.fromtimestamp(w["resets_at"], ZoneInfo(zone))
+            clock = reset.strftime("%-I:%M%p").lower().replace(":00", "")
+            require(when == (reset.strftime("%b %-d, ") if cadence == "week" else "") + clock,
+                    "Claude reset differs from CLI or uses an unsupported format")
+        else:
+            require(w["resets_at"] is None, "Claude reset missing from CLI")
+    require(seen and seen == set(windows), "missing Claude windows or unsupported /usage format")
+
+
+def check_agy_quota(usage, groups):
+    live = {w["label"]: w for w in usage["windows"]}
+    buckets = [b for group in groups for b in group["buckets"]]
+    require(buckets and len(live) == len(buckets) == len(usage["windows"])
+            and len({b["id"] for b in buckets}) == len(buckets), "missing or duplicate AGY windows")
+    for b in buckets:
+        label = AGY_WINDOWS.get(b["id"])
+        if label not in live and label and label.endswith(" · Gemini"):
+            label = label.split(" · ")[0]
+        require(label in live, "unrecognized or missing AGY window")
+        frac = b["remaining_fraction"]
+        pct = live[label]["pct"]
+        require(0 <= frac <= 1 and (pct == 0) == (frac == 1) and (pct == 100) == (frac == 0)
+                and abs(pct - 100 * (1 - frac)) <= 0.1, "AGY percentage mismatch")
+        reset = b.get("reset_time")
+        expected = int(datetime.fromisoformat(reset).timestamp()) if reset else None
+        require(live[label]["resets_at"] == expected, "AGY reset time differs")
+
+
 def check_codex(codex):
     account, limits, usage = codex_readings()
     require(account["account"]["email"] == codex["account"]["email"], "Codex login mismatch")
@@ -89,8 +184,15 @@ def check_codex(codex):
     if workspace and limits.get("accountId"):
         require(workspace == limits["accountId"], "Codex quota workspace differs")
     tokens = codex["tokens"]
-    require(all(p.get("account_id") == codex["account"].get("account_id")
-                for p in (tokens, codex["usage"])), "Codex workspace tag mismatch")
+    user = account.get("userId")
+    key = account["account"].get("accountId")
+    if account.get("workspaceRouting") or user:
+        fields = json.dumps([workspace or key, bool(user), user or account["account"]["email"]],
+                            ensure_ascii=False, separators=(",", ":")).encode()
+        key = "codex-" + hashlib.sha256(fields).hexdigest()
+    require(key and key == codex["account"].get("account_id")
+            and all(p.get("account_id") == key for p in (tokens, codex["usage"])),
+            "Codex workspace tag mismatch")
     today = date.fromisoformat(tokens["collection_day"])
     require(today == date.today(), "Codex collection day differs from this computer's date")
     days = {}
@@ -102,18 +204,7 @@ def check_codex(codex):
             and tokens["last_7_days"] == (sum(days.values()) if days else None)
             and tokens["lifetime"] == (usage.get("summary") or {}).get("lifetimeTokens"),
             "Codex daily coverage or totals changed between readings")
-    credits = limits["rateLimits"].get("credits") or {}
-    balance = "unlimited" if credits.get("unlimited") else (
-        credits.get("balance") if credits.get("hasCredits") else None)
-    require(codex["usage"]["credits"] == balance, "Codex credit balance mismatch")
-    for slot in ("primary", "secondary"):
-        window = limits["rateLimits"].get(slot)
-        if window:
-            cadence = {300: "5-hour", 10080: "Weekly"}.get(window.get("windowDurationMins"))
-            require(any((not cadence or w["label"].split(" · ")[0] == cadence)
-                        and w["resets_at"] == window.get("resetsAt")
-                        and abs(w["pct"] - window["usedPercent"]) <= 1
-                        for w in codex["usage"]["windows"]), "Codex quota or reset mismatch")
+    check_codex_quota(codex["usage"], limits)
     print("PASS Codex plan, credits, quota, reset times, daily coverage, week and lifetime totals")
 
 
@@ -121,22 +212,34 @@ def check():
     require(COLLECTOR.is_file(), "build the release collector first")
     claude = json.loads(run("claude", "auth", "status", "--json"))
     run("codex", "login", "status")
+    started = int(time.time())
     start = time.monotonic()
     frames = [json.loads(line) for line in run(str(COLLECTOR), "--stream").splitlines()]
     elapsed = time.monotonic() - start
+    finished = int(time.time())
     require(frames and frames[-1]["pending"] == [], "incomplete collector stream")
     data = frames[-1]
+    # Do not immediately probe a throttled account a second time via /usage.
+    # Check the other providers and the UI, then fail the live gate explicitly.
+    claude_throttled = "rate-limit" in str(data["claude"]["usage"].get("error"))
     for name in ("claude", "codex", "gemini"):
         account = data[name]["account"]
         require(account["logged_in"] and account["observation"] == "verified", f"{name} login")
         usage = data[name]["usage"]
         if usage.get("off"):
             print(f"SKIP {name} live limits disabled in settings")
+        elif name == "claude" and claude_throttled:
+            require(not usage.get("windows"), "Claude error presented as live readings")
+            print("SKIP Claude /usage while rate limited")
         else:
+            require("rate-limit" not in str(usage.get("error")), f"{name} rate limited the quota check")
             require(not usage.get("error") and not usage.get("stale")
                     and isinstance(usage["windows"], list), f"{name} live quota")
+            require(started <= usage.get("fetched_at", 0) <= finished, f"{name} old quota timestamp")
+        tokens = data[name]["tokens"]
+        require(started <= tokens["collected_at"] <= finished and not tokens.get("stale")
+                and not tokens.get("error"), f"{name} old or unavailable token totals")
         if name != "codex":
-            tokens = data[name]["tokens"]
             require(tokens["today_total"] == sum(tokens["today_" + key] for key in
                     ("uncached_input", "output", "cache_read", "cache_write")), f"{name} token arithmetic")
     require(claude["loggedIn"] and claude.get("email")
@@ -149,32 +252,36 @@ def check():
                             ensure_ascii=False, separators=(",", ":")).encode()
         key = "claude-" + hashlib.sha256(fields).hexdigest()
         require(data["claude"]["account"]["account_id"] == key, "Claude organization mismatch")
-        if not data["claude"]["usage"].get("off"):
+        if not claude_throttled and not data["claude"]["usage"].get("off"):
             require(data["claude"]["usage"]["account_id"] == key, "Claude quota organization mismatch")
-    print("PASS Claude identity, plan, quota ownership and local token arithmetic")
+    print("PASS Claude identity, plan and local token arithmetic")
     check_codex(data["codex"])
+    if not claude_throttled and not data["claude"]["usage"].get("off"):
+        reply = json.loads(run("claude", "--strict-mcp-config", "--no-session-persistence", "--tools", "",
+                               "--output-format", "json", "-p", "/usage"))
+        check_claude_quota(data["claude"]["usage"], reply)
+        after = json.loads(run("claude", "auth", "status", "--json"))
+        require(all(after.get(k) == claude.get(k) for k in ("email", "orgId", "loggedIn")),
+                "Claude account changed during check")
+        print("PASS Claude /usage percentages, scopes and reset times")
     if not data["gemini"]["usage"].get("off"):
         key = data["gemini"]["account"].get("account_id")
         require(key and data["gemini"]["usage"].get("account_id") == key, "Gemini quota ownership")
         # Run the reference CLI last. It can renew the session and mask a
         # collector that cannot recover on its own after an idle period.
         groups = json.loads(run("agy", "usage", "--json"))["command"]["data"]["groups"]
-        live = {w["label"]: w for w in data["gemini"]["usage"]["windows"]}
-        buckets = [b for group in groups for b in group["buckets"]]
-        require(buckets, "AGY returned no quota buckets")
-        require(len(live) == len(buckets) == len(data["gemini"]["usage"]["windows"]),
-                "Unexpected AGY quota window count")
-        for b in buckets:
-            label = AGY_WINDOWS.get(b["id"])
-            require(label in live, "unrecognized or missing AGY window")
-            # CLI and collector calls are separate observations. Allow a small
-            # change for rounding and concurrent usage during the comparison.
-            require(abs(live[label]["pct"] - 100 * (1 - b["remaining_fraction"])) <= 1.0,
-                    "AGY quota differs by over one percentage point")
-            reset = b.get("reset_time")
-            expected = int(datetime.fromisoformat(reset).timestamp()) if reset else None
-            require(live[label]["resets_at"] == expected, "AGY reset time differs")
-        print(f"PASS {len(buckets)} AGY quota windows match the CLI")
+        usage = data["gemini"]["usage"]
+        check_agy_quota(usage, groups)
+        print("PASS AGY quota windows and resets match the CLI")
+        credits = json.loads(run("agy", "--output-format", "json", "--print", "/credits"))
+        require(credits["status"] == "SUCCESS" and credits["num_turns"] == 0
+                and credits["command"]["name"] == "credits", "AGY /credits unavailable")
+        if usage["credits"] is not None:
+            require(usage["credits"] == credits["command"]["data"]["remaining_credits"],
+                    "AGY credit balance mismatch")
+            print("PASS AGY credit balance")
+        else:
+            print("SKIP AGY account response omitted balance. CLI credits have no account identifier.")
     try:
         view = subprocess.run(
             ["gjs", "-m", str(ROOT / "verify/live-ui.mjs")],
@@ -183,8 +290,9 @@ def check():
     except subprocess.TimeoutExpired:
         raise SystemExit("FAIL live UI check timed out") from None
     require(view.returncode == 0, "live UI mismatch. Pipe the final collector frame into gjs -m verify/live-ui.mjs")
-    print("PASS live account labels, limit windows, credits, token tiles and Rex view models")
+    print("PASS account labels, quota states, credits, token tiles and Rex view models")
     print(f"PASS complete live stream in {elapsed:.2f} s")
+    require(not claude_throttled, "Claude rate limited the live quota check")
 
 
 if __name__ == "__main__":

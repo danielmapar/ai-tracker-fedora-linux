@@ -36,8 +36,14 @@ fn allowlisted_limit_reached(v: &Value) -> Value {
     let Some(raw) = v.as_str() else {
         return Value::Null;
     };
-    let clean = sanitize_text(raw, 32).to_ascii_lowercase();
+    // Compare the entire enum, including workspace reasons longer than 32 chars.
+    let clean = raw.trim().to_ascii_lowercase();
     match clean.as_str() {
+        "rate_limit_reached"
+        | "workspace_owner_credits_depleted"
+        | "workspace_member_credits_depleted"
+        | "workspace_owner_usage_limit_reached"
+        | "workspace_member_usage_limit_reached" => json!(clean),
         "primary" => json!("primary"),
         "secondary" => json!("secondary"),
         "five_hour" => json!("five_hour"),
@@ -53,6 +59,33 @@ fn allowlisted_limit_reached(v: &Value) -> Value {
         "limit_reached" => json!("limit_reached"),
         _ => Value::Null,
     }
+}
+
+// Use the same pool for quota metadata and windows. Older servers include
+// the main pool only in rateLimits, with auxiliary pools in the map.
+fn main_pool(rl: &Value) -> &Value {
+    rl["rateLimitsByLimitId"]
+        .get("codex")
+        .filter(|pool| pool.is_object())
+        .unwrap_or(&rl["rateLimits"])
+}
+
+fn codex_quota(rl: &Value) -> Value {
+    let main = main_pool(rl);
+    let credits = &main["credits"];
+    let capped = cap_usage_windows(codex_windows(rl));
+    let mut out = json!({
+        "windows": capped.windows,
+        "credits": if credits["unlimited"].as_bool() == Some(true) { json!("unlimited") }
+                   else if credits["hasCredits"].as_bool() == Some(true) { sanitize_credits_balance(&credits["balance"]) }
+                   else { Value::Null },
+        "reset_credits": rl["rateLimitResetCredits"]["availableCount"].as_u64(),
+        "limit_reached": allowlisted_limit_reached(&main["rateLimitReachedType"]),
+        "ordinary_usage_allowed": rl["ordinaryUsageAllowed"].as_bool(),
+        "spend_control_reached": main["spendControlReached"].as_bool(),
+    });
+    attach_capped_window_meta(&mut out, &capped);
+    out
 }
 
 /// Validate Codex `credits.balance` as a finite numeric value or finite numeric string (R13-05).
@@ -165,6 +198,21 @@ pub(crate) fn codex_windows(rl: &Value) -> Vec<UsageWindow> {
                 label,
                 pct,
                 resets_at: w["resetsAt"].as_i64(),
+            });
+        }
+    }
+    // Unlimited spend caps also report a percentage. That placeholder is
+    // not a usage window and must never trigger a warning.
+    let spend = &main_pool(rl)["individualLimit"];
+    if spend["limit"]
+        .as_str()
+        .is_some_and(|s| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
+    {
+        if let Some(remaining) = spend["remainingPercent"].as_u64().filter(|r| *r <= 100) {
+            out.push(UsageWindow {
+                label: "Spending limit".into(),
+                pct: (100 - remaining) as f64,
+                resets_at: spend["resetsAt"].as_i64(),
             });
         }
     }
@@ -439,20 +487,7 @@ fn build_codex_part(
                 AccountState::SignedIn(acct) => last_good_part(
                     "codex-usage-last.json",
                     match r {
-                        Some(Ok(rl)) => {
-                            let main = &rl["rateLimits"];
-                            let credits = &main["credits"];
-                            let capped = cap_usage_windows(codex_windows(&rl));
-                            let mut out = json!({
-                                "windows": capped.windows,
-                                "credits": if credits["unlimited"].as_bool() == Some(true) { json!("unlimited") }
-                                           else if credits["hasCredits"].as_bool() == Some(true) { sanitize_credits_balance(&credits["balance"]) }
-                                           else { Value::Null },
-                                "limit_reached": allowlisted_limit_reached(&main["rateLimitReachedType"]),
-                            });
-                            attach_capped_window_meta(&mut out, &capped);
-                            out
-                        }
+                        Some(Ok(rl)) => codex_quota(&rl),
                         Some(Err(e)) => {
                             json!({ "error": e.limits_message(), "error_code": e.code() })
                         }
@@ -754,6 +789,53 @@ pub fn codex_api(date: &str, midnight: i64, collected_at: i64, tx: &Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_server_limits_and_reset_credits_are_separate() {
+        for reason in [
+            "rate_limit_reached",
+            "workspace_owner_credits_depleted",
+            "workspace_member_credits_depleted",
+            "workspace_owner_usage_limit_reached",
+            "workspace_member_usage_limit_reached",
+        ] {
+            assert_eq!(allowlisted_limit_reached(&json!(reason)), reason);
+            assert_eq!(
+                allowlisted_limit_reached(&json!(format!("{reason} extra"))),
+                Value::Null
+            );
+        }
+        let limits = json!({
+            "ordinaryUsageAllowed": false,
+            "rateLimitResetCredits": {"availableCount": 3, "credits": [{"id":"private"}]},
+            "rateLimits": {"credits": {"unlimited": true}},
+            "rateLimitsByLimitId": {"codex": {
+                "credits": {"hasCredits": true, "balance":"42"},
+                "rateLimitReachedType": "workspace_member_usage_limit_reached",
+                "individualLimit": {"limit":"20.00", "remainingPercent": 25, "resetsAt": 128},
+                "spendControlReached": true
+            }}
+        });
+        let q = codex_quota(&limits);
+        assert_eq!(q["credits"], "42");
+        assert_eq!(q["reset_credits"], 3);
+        assert_eq!(q["ordinary_usage_allowed"], false);
+        assert_eq!(q["spend_control_reached"], true);
+        assert_eq!(q["limit_reached"], "workspace_member_usage_limit_reached");
+        assert_eq!(
+            q["windows"],
+            json!([{"label":"Spending limit","pct":75.0,"resets_at":128}])
+        );
+        assert!(!q.to_string().contains("private"));
+        let legacy = codex_quota(&json!({
+            "rateLimits": {"individualLimit":{"limit":"unlimited","remainingPercent":100}},
+            "rateLimitResetCredits":{"availableCount":0}
+        }));
+        assert_eq!(legacy["windows"], json!([]));
+        assert_eq!(legacy["reset_credits"], 0);
+        assert!(legacy["ordinary_usage_allowed"].is_null());
+        assert!(codex_quota(&json!({}))["reset_credits"].is_null());
+    }
     use crate::cache::unique_test_dir;
 
     #[test]

@@ -250,7 +250,7 @@ export function buildLimits(host, m, tab, reason) {
         // R7-08 & R8-08: Collector makes no quota request for API-key auth; render provider-specific notice.
         card.add_child(buildNotice('dialog-information-symbolic', 'Limits unavailable for API keys',
             apiKeyLimitsDetail(tab.key), 'idle'));
-    } else if (!u.windows.length) {
+    } else if (!u.windows.length && !u.limitReached) {
         card.add_child(buildNotice('object-select-symbolic', 'No active limit windows',
             'Nothing is counting toward a limit right now.', 'idle'));
     } else {
@@ -258,7 +258,8 @@ export function buildLimits(host, m, tab, reason) {
             card.add_child(buildNotice('dialog-warning-symbolic', `Saved numbers from ${u.staleAt}`,
                 u.staleNote, 'warn'));
         }
-        buildGauges(host, card, u.windows, tab, reason);
+        if (u.windows.length)
+            buildGauges(host, card, u.windows, tab, reason);
         if (u.omittedWindows > 0) {
             card.add_child(label(
                 `+${fmtCount(u.omittedWindows)} more`,
@@ -270,8 +271,7 @@ export function buildLimits(host, m, tab, reason) {
 
     if (m.account.loggedIn && !u.off && !(loading && u.missing)) {
         if (u.limitReached) {
-            card.add_child(buildNotice('dialog-error-symbolic', 'Rate limit reached',
-                `Codex reports the ${u.limitReached} limit as reached.`, 'bad'));
+            card.add_child(buildNotice('dialog-error-symbolic', u.limitTitle, u.limitDetail, 'bad'));
         }
         for (const x of u.extras)
             card.add_child(buildExtraRow(x));

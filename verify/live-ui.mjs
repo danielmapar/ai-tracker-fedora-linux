@@ -15,7 +15,9 @@ for (const key of ['claude', 'codex', 'gemini']) {
     const {account, usage, tokens} = buildModel(key, source);
     check(account.loggedIn && !account.identityInvalid && account.title === source.account.email, key + ' login');
     check(account.plan === planName(source.account.plan ?? source.usage.plan), key + ' plan');
-    if (!source.usage.off) {
+    if (key === 'claude' && source.usage.error?.includes('rate-limit')) {
+        check(usage.error && !usage.windows.length && !usage.staleAt, 'Claude throttling without cache');
+    } else if (!source.usage.off) {
         check(!usage.error && !usage.staleAt && !usage.incomplete, key + ' freshness');
         check(usage.windows.length === source.usage.windows.length &&
             usage.omittedWindows === (source.usage.omitted_windows ?? 0), key + ' quota count');
@@ -30,6 +32,12 @@ for (const key of ['claude', 'codex', 'gemini']) {
         const balance = source.usage.credits;
         const expected = balance === 'unlimited' ? 'Unlimited' : balance == null ? undefined : fmtCount(Number(balance));
         check(credit?.value === expected, key + ' credit balance');
+        const resets = usage.extras.find(x => x.label === 'Available resets');
+        const count = source.usage.reset_credits;
+        check(resets?.value === (count > 0 ? fmtCount(count) : undefined), key + ' available resets');
+        const blocked = source.usage.limit_reached || source.usage.ordinary_usage_allowed === false ||
+            source.usage.spend_control_reached === true;
+        check(Boolean(usage.limitReached) === Boolean(blocked), key + ' blocked state');
         const extra = source.usage.extra_usage?.pct;
         check(usage.extras.find(x => x.kind === 'bar')?.pct === (extra ?? undefined), key + ' extra usage');
     }

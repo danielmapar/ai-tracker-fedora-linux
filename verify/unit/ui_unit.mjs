@@ -541,6 +541,20 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         'missing buckets do not hide lifetime');
     eq(usageModel({windows: [], extra_usage: {pct: null}}).extras.length, 0, 'unknown monthly usage is not 0%');
     eq(usageModel({windows: [], credits: '0.001'}).extras[0].value, '<0.01', 'tiny credit balance stays positive');
+    for (const role of ['owner', 'member']) {
+        eq(usageModel({limit_reached: `workspace_${role}_credits_depleted`}).limitTitle,
+            'Workspace credits depleted', 'Codex workspace balance reason');
+        eq(usageModel({limit_reached: `workspace_${role}_usage_limit_reached`}).limitTitle,
+            'Workspace limit reached', 'Codex workspace limit reason');
+    }
+    eq(usageModel({limit_reached: 'rate_limit_reached'}).limitTitle, 'Rate limit reached', 'Codex usage cap');
+    eq(usageModel({spend_control_reached: true}).limitTitle, 'Spending limit reached', 'Codex spend cap');
+    eq(usageModel({ordinary_usage_allowed: false, windows: [{pct: 1}]}).limitTitle,
+        'Included usage unavailable', 'Codex low usage does not imply recovery');
+    eq(usageModel({ordinary_usage_allowed: null}).limitReached, null, 'unknown permission does not mean denied');
+    eq(usageModel({credits: 0, reset_credits: 2}).extras.map(x => [x.label, x.value]),
+        [['Credits', '0'], ['Available resets', '2']], 'Codex credits vs resets');
+    eq(usageModel({credits: null, reset_credits: 0}).extras, [], 'absent balance and no resets');
 }
 
 {

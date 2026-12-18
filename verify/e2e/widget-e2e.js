@@ -618,7 +618,28 @@ function defineTests(ext) {
     test('Limits', 'a reached limit is shown as reached', async c => {
         await c.show('heavy', 'codex');
         c.expectText(/Rate limit reached/, 'Codex rate limit');
+        c.expectText(/^Available resets$/m, 'Codex earned resets separate from balance');
+        c.expectText(/^2$/m, 'Codex earned reset count');
+        c.expectNoText(/rate_limit_reached/, 'hide Codex wire codes');
         c.expectText(/limit reached/i, 'ring tag');
+        for (const [code, title] of [
+            ['workspace_owner_credits_depleted', 'Workspace credits depleted'],
+            ['workspace_member_credits_depleted', 'Workspace credits depleted'],
+            ['workspace_owner_usage_limit_reached', 'Workspace limit reached'],
+            ['workspace_member_usage_limit_reached', 'Workspace limit reached'],
+        ]) {
+            await c.show(custom('limited', 'healthy', d => {
+                d.codex.usage = {windows: [], limit_reached: code, reset_credits: 0};
+            }), 'codex');
+            c.expectText(new RegExp(title), 'Codex workspace reason');
+            c.expectNoText(/No active limit windows|Available resets|workspace_/, 'no contradictory empty state');
+        }
+        await c.show(custom('blocked', 'healthy', d => {
+            d.codex.usage.ordinary_usage_allowed = false;
+        }), 'codex');
+        c.expectText(/Included usage unavailable/, 'explicit denial despite low usage');
+        await c.show('healthy', 'codex');
+        c.expectNoText(/Included usage unavailable|Available resets/, 'fresh response clears old denial');
     });
 
     test('Limits', 'extra usage and credits', async c => {

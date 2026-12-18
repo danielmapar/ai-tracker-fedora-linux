@@ -61,9 +61,14 @@ pub(crate) fn gemini_credits(lca: &Value) -> Value {
         }
         None
     };
+    // A minimum charge is not a balance. Never substitute an unrelated
+    // pool when the Google One entry omits its amount.
     arr.iter()
-        .find(|c| c["creditType"].as_str() == Some("GOOGLE_ONE_AI") && !c["creditAmount"].is_null())
-        .or_else(|| arr.iter().find(|c| !c["creditAmount"].is_null()))
+        .find(|c| c["creditType"].as_str() == Some("GOOGLE_ONE_AI"))
+        .or_else(|| {
+            arr.iter()
+                .find(|c| c["creditType"].is_null() && !c["creditAmount"].is_null())
+        })
         .and_then(|c| parse_amt(&c["creditAmount"]))
         .unwrap_or(Value::Null)
 }
@@ -436,6 +441,13 @@ mod tests {
 
     #[test]
     fn gemini_plan_tiers_and_credits() {
+        let mut sparse = json!({"paidTier":{"availableCredits":[
+            {"creditType":"OTHER","creditAmount":50},
+            {"creditType":"GOOGLE_ONE_AI","minimumCreditAmountForUsage":1}
+        ]}});
+        assert!(gemini_credits(&sparse).is_null());
+        sparse["paidTier"]["availableCredits"][1]["creditAmount"] = json!("0");
+        assert_eq!(gemini_credits(&sparse), json!(0));
         let ultra = json!({
             "currentTier": { "id": "standard-tier", "name": "Gemini Code Assist" },
             "paidTier": {

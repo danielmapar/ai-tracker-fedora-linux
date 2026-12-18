@@ -39,7 +39,8 @@ s["claude"]["usage"]["extra_usage"] = {"pct": 45.0, "used": 2250, "limit": 5000,
 s["codex"]["usage"]["windows"] = [
     {"label": "5-hour", "pct": 100.0, "resets_at": now + 38*60},
     {"label": "Weekly", "pct": 81.0, "resets_at": now + 1*D + 3*H}]
-s["codex"]["usage"]["limit_reached"] = "primary"
+s["codex"]["usage"]["limit_reached"] = "rate_limit_reached"
+s["codex"]["usage"]["reset_credits"] = 2
 s["gemini"]["usage"]["windows"] = [
     {"label": "5-hour · Gemini", "pct": 94.0, "resets_at": now + 1*H + 45*60},
     {"label": "5-hour · Claude & GPT", "pct": 72.0, "resets_at": now + 2*H + 10*60}]

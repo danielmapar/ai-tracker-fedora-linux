@@ -159,6 +159,37 @@ export function resetText(w, now = nowS()) {
     return `Resets in ${fmtDuration(left)}`;
 }
 
+// Only the server can say whether included usage is allowed. A low
+// percentage or a reset time in the past does not establish that.
+function limitNotice(u) {
+    const reason = u.limit_reached ? sanitizeLabel(redactText(u.limit_reached), 48) : null;
+    let title = 'Rate limit reached';
+    let detail = 'Codex reports that a usage limit has been reached.';
+    switch (reason) {
+    case 'workspace_owner_credits_depleted':
+    case 'workspace_member_credits_depleted':
+        title = 'Workspace credits depleted';
+        detail = 'Codex reports no remaining workspace credits.';
+        break;
+    case 'workspace_owner_usage_limit_reached':
+    case 'workspace_member_usage_limit_reached':
+        title = 'Workspace limit reached';
+        detail = 'Codex reports that the workspace usage limit has been reached.';
+        break;
+    default:
+        if (u.spend_control_reached === true) {
+            title = 'Spending limit reached';
+            detail = 'Codex reports that the spending cap has been reached.';
+        } else if (!reason && u.ordinary_usage_allowed === false) {
+            title = 'Included usage unavailable';
+            detail = 'Codex reports that included usage is currently blocked.';
+        } else if (!reason) {
+            return {limitReached: null};
+        }
+    }
+    return {limitReached: reason ?? title, limitTitle: title, limitDetail: detail};
+}
+
 export function usageModel(u, allowStale = true, accountId = null, unfinished = false) {
     if (!u || typeof u !== 'object') {
         return {
@@ -213,13 +244,15 @@ export function usageModel(u, allowStale = true, accountId = null, unfinished = 
         extras.push({kind: 'value', label: 'Credits', value: 'Unlimited'});
     else if (Number.isFinite(num(u.credits)))
         extras.push({kind: 'value', label: 'Credits', value: fmtCount(num(u.credits))});
+    if (Number.isSafeInteger(u.reset_credits) && u.reset_credits > 0)
+        extras.push({kind: 'value', label: 'Available resets', value: fmtCount(u.reset_credits)});
     return {
         error: null,
         windows,
         omittedWindows,
         worstWindow,
         extras,
-        limitReached: u.limit_reached ? sanitizeLabel(redactText(u.limit_reached), 48) : null,
+        ...limitNotice(u),
         incomplete: unfinished,
     };
 }
@@ -369,7 +402,7 @@ export function buildModel(key, d, pending = new Set(), unfinished = new Set(), 
     } else if (usage.incomplete) {
         usageIssue = {level: 'warn', text: 'Limits incomplete'};
     } else if (usage.limitReached) {
-        usageIssue = {level: 'bad', text: 'Rate limit reached'};
+        usageIssue = {level: 'bad', text: usage.limitTitle};
     } else if (usage.worstWindow || usage.windows.length) {
         const top = usage.worstWindow ?? usage.windows.reduce((a, b) => (b.pct > a.pct ? b : a));
         const lv = pctLevel(top.pct);

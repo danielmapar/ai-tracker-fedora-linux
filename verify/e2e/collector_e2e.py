@@ -1904,6 +1904,50 @@ def _(sb):
         assert not {"stale", "windows", "today", "lifetime"}.intersection(result), result
 
 
+@test("Codex workspace limits, recovery permissions and reset credits")
+def _(sb):
+    sb.set_codex({"raw_limits_result": {
+        "ordinaryUsageAllowed": False,
+        "rateLimits": {"credits": {"unlimited": True}},
+        "rateLimitsByLimitId": {
+            "codex": {
+                "primary": {"usedPercent": 10, "windowDurationMins": 300},
+                "credits": {"hasCredits": True, "balance": "2.25"},
+                "rateLimitReachedType": "workspace_owner_usage_limit_reached",
+                "spendControlReached": True,
+                "individualLimit": {"limit": "10", "remainingPercent": 0, "resetsAt": NOW + 3600},
+            },
+        },
+        "rateLimitResetCredits": {"availableCount": 2, "credits": [{"id": "PRIVATE_RESET"}]},
+    }})
+    frames, _, _ = sb.collect("--stream")
+    quota = frames[-1]["codex"]["usage"]
+    eq(quota["limit_reached"], "workspace_owner_usage_limit_reached", "workspace cap")
+    eq(quota["credits"], "2.25", "current Codex pool balance")
+    eq(quota["reset_credits"], 2, "available count independent of detail rows")
+    eq(quota["ordinary_usage_allowed"], False, "low percentage does not clear denial")
+    eq(quota["spend_control_reached"], True, "spending limit")
+    eq(quota["windows"][-1], {"label": "Spending limit", "pct": 100, "resets_at": NOW + 3600},
+       "spending window and reset")
+    assert "PRIVATE_RESET" not in json.dumps(frames)
+    for reason in ("rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+                   "workspace_member_usage_limit_reached"):
+        sb.set_codex({"raw_limits_result": {
+            "rateLimits": {"rateLimitReachedType": reason, "individualLimit": {"limit": "unlimited",
+                                                                               "remainingPercent": 100}},
+            "rateLimitResetCredits": {"availableCount": 0},
+        }})
+        q = sb.collect("--stream")[0][-1]["codex"]["usage"]
+        eq(q["limit_reached"], reason, "legacy pool preserves server reason")
+        eq(q["windows"], [], "unlimited cap omitted")
+        eq(q["reset_credits"], 0, "zero is a known count")
+        eq(q["ordinary_usage_allowed"], None, "unknown permission stays unknown")
+    sb.set_codex({"raw_limits_result": {"rateLimits": {}, "rateLimitResetCredits": {"availableCount": -1}}})
+    q = sb.collect("--stream")[0][-1]["codex"]["usage"]
+    eq(q["limit_reached"], None, "denial does not survive a fresh snapshot")
+    eq(q["reset_credits"], None, "invalid reset count suppressed")
+
+
 @test("Codex workspace identity and non-subscription CLI logins")
 def _(sb):
     acct = {"account": {"type": "chatgpt", "email": "same@example.com", "planType": "promax"},

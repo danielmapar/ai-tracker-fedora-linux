@@ -38,6 +38,7 @@ step "collector build" "$CARGO" build --release --quiet --manifest-path "$R/coll
 step "UI WCAG AA contrast" python3 -I "$V/contrast-check.py"
 step "UI JS lint" gjs -m "$V/lint-js.mjs" --self-test
 step "UI GJS unit tests" gjs -m "$V/unit/ui_unit.mjs"
+step "CLI reference parsers" python3 -I "$V/unit/live_cli_test.py"
 if command -v shellcheck >/dev/null 2>&1; then
     step "shellcheck" shellcheck "$R/install.sh" "$R/app/ai-tracker" "$V/run.sh" "$V/e2e.sh" "$V/test-all.sh" "$V/app-test.sh"
 fi
