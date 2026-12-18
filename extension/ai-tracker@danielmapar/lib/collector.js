@@ -159,9 +159,9 @@ export function loadSnapshot(path, cancellable, onResult) {
     });
 }
 
-// Run `agent-usage --stream` with a strict 1 MiB per-line byte bound applied BEFORE decoding.
+// Only request account usage. Apply the 1 MiB per-line byte bound BEFORE decoding.
 export function startCollectorStream({collectorPath = COLLECTOR, timeoutS = COLLECTOR_TIMEOUT_S, onLine, onFinish}) {
-    const proc = Gio.Subprocess.new([collectorPath, '--stream'],
+    const proc = Gio.Subprocess.new([collectorPath, '--stream', '--account-only'],
         Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
     const cancellable = new Gio.Cancellable();
     const stdout = proc.get_stdout_pipe();

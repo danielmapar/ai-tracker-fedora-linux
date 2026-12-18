@@ -1,13 +1,13 @@
 # AI Tracker for Fedora Linux
 
-See plan limits, reset times and token usage for Claude Code, Codex and Gemini (Antigravity CLI) in the GNOME top bar. **Rex is the only integration for remote tabs and sessions.** Its dock stays in place as you switch between accounts and tools.
+See account usage across devices for Claude Code, Codex and Gemini (Antigravity CLI) in the GNOME top bar. **Rex is the only integration for remote tabs and sessions.** Its dock stays in place as you switch between accounts and tools.
 
 <p align="center">
   <img src="docs/demo.gif" width="408" alt="AI Tracker loading usage, switching to Codex and expanding the shared Rex dock">
 </p>
 
 - Each limit ring shows usage, reset time and pace. When a window is filling quickly, the tracker estimates when it will run out.
-- Claude and Gemini show today's tokens on this computer. The cache percentage counts reads only.
+- Claude and Gemini show the quota windows reported for the signed-in account. These reports omit daily token totals. A weekly percentage cannot tell you how many tokens you used today.
 - Codex shows whole-account tokens for today, the last seven days and the account's lifetime. **No report** means Codex hasn't supplied today's figure. A partial week shows how many days Codex reported.
 - Open the menu for a fresh reading or click **Refresh**. Saved readings appear while new results stream in. There is no periodic polling.
 - Gemini renews an expired Google session through `agy usage --json` when you refresh. Keep AGY installed and signed in. A revoked Google login may still require you to sign in again.
@@ -46,14 +46,15 @@ Merge the keys you want into `~/.config/ai-tracker/config.json`. The defaults ar
 }
 ```
 
-The Claude limit rings use an undocumented endpoint with your Claude Code login. Review [Anthropic's usage terms](https://code.claude.com/docs/en/legal-and-compliance) before opting in. Local token totals work with live limits off.
+The Claude limit rings use an undocumented endpoint with your Claude Code login. Review [Anthropic's usage terms](https://code.claude.com/docs/en/legal-and-compliance) before opting in. The diagnostic CLI can still count local transcripts with live limits off.
 
 ## Development
 
 See [How it works](docs/HOW-IT-WORKS.md) for data sources, privacy, latency budgets and verification.
 
 ```sh
-agent-usage --offline --stream   # Local data only. Output can contain account details.
+agent-usage --stream --account-only  # Same readings as the widget. Output is private.
+agent-usage --offline --stream       # Diagnostics including local transcript counts
 sh verify/test-all.sh             # Sandboxed collector, launcher and GNOME tests
 sh verify/demo.sh                 # Record the demo using synthetic accounts
 ```

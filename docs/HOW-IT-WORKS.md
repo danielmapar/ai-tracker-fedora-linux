@@ -3,7 +3,7 @@
 The GNOME extension owns the menu. The Rust collector runs on demand, prints snapshots and exits. The app launcher asks the extension to open over D-Bus. Launching it again reuses the same menu.
 
 <p>
-  <img src="claude.png" width="300" alt="Claude usage and token totals">
+  <img src="claude.png" width="300" alt="Claude account usage and reset times">
   <img src="codex.png" width="300" alt="Codex limits with daily, seven-day and lifetime tokens">
 </p>
 
@@ -11,9 +11,9 @@ The GNOME extension owns the menu. The Rust collector runs on demand, prints sna
 
 | Tab | Account and quota sources | Token totals |
 | --- | --- | --- |
-| Claude | Local Claude Code account metadata, with [CLI](https://code.claude.com/docs/en/cli-reference) fallback via `claude auth status --json`. A CLI plan tier takes precedence. A local tier can fill a missing value only for the same account and subscription. Live limits require explicit opt-in. | Local JSONL transcripts under `~/.claude/projects` |
+| Claude | Local Claude Code account metadata, with [CLI](https://code.claude.com/docs/en/cli-reference) fallback via `claude auth status --json`. A CLI plan tier takes precedence. A local tier can fill a missing value only for the same account and subscription. Live limits require explicit opt-in. | The quota response omits daily totals. [Claude Code analytics](https://support.claude.com/en/articles/12157520-claude-code-usage-analytics) is unavailable on individual plans. |
 | Codex | A short-lived [app-server](https://learn.chatgpt.com/docs/app-server) subprocess using private standard input and output. It requests `account/read` and `account/rateLimits/read`. | `account/usage/read` supplies daily buckets and a lifetime total. |
-| Gemini | Antigravity CLI login from the session keyring or API-key mode. Google Code Assist supplies plan, credits and quota windows through `loadCodeAssist`, `retrieveUserQuotaSummary` and a `retrieveUserQuota` fallback. Compare quota windows with [agy usage --json](https://antigravity.google/docs/cli/commands/usage/). | One `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl` per conversation |
+| Gemini | Antigravity CLI login from the session keyring or API-key mode. Google Code Assist supplies plan, credits and quota windows through `loadCodeAssist`, `retrieveUserQuotaSummary` and a `retrieveUserQuota` fallback. Compare quota windows with [agy usage --json](https://antigravity.google/docs/cli/commands/usage/). | AGY reports quota by model group and time window. It omits daily token totals. |
 
 The Codex client checks the account first, sends the two independent requests together and checks the account again after each response. It discards a result if the account changed or cannot be verified. The collector fingerprints the current user and workspace together and rejects quota responses for another workspace. It skips ChatGPT subscription requests for API key, Amazon Bedrock and Google Cloud logins. The child process exits after collection.
 
@@ -21,7 +21,9 @@ Codex uses the named Codex pool when available. A finite individual spending cap
 
 Codex totals use the provider's dated records for the last seven local calendar dates, including today. A missing report shows **No report** and an explicit zero shows **0**. The average appears only for a complete week. The tracker keeps lifetime totals when daily records are missing and never fills gaps with this computer's logs.
 
-Claude and Gemini counts describe this machine, including work done under other accounts today. Their local day starts at midnight. The total includes uncached input, output, cache writes and cache reads. **From cache** measures reads as a share of the total. The scanner checks file metadata, reuses verified prefixes and reads new records in bounded batches. For Gemini it probes the known log path directly, skipping generated artifacts and duplicate full transcripts. A change in AGY's directory layout would need a corresponding scanner update.
+The widget displays usage for the signed-in account across devices. For example, a 2% weekly reading still appears when this computer has no saved sessions. Quota percentages can cover multiple days and overlapping model limits. The tracker never adds these percentages or converts them to token counts.
+
+For local diagnostics, running `agent-usage` without `--account-only` also counts saved Claude and Gemini transcripts on this machine since local midnight. Those counts can include other accounts and miss unsaved sessions. The widget skips both scans and ignores these counts in older snapshots.
 
 Claude's account and organization determine which saved quotas can appear. A model such as Fable can reach its own limit while the overall weekly quota still has room. Each Gemini gauge shows the reset time of the bucket that supplied its percentage. An absent credit balance stays hidden.
 
@@ -33,7 +35,7 @@ The CLI has seven seconds to finish. Its output is discarded because the quota r
 
 ## Streaming and performance
 
-The extension preloads the last snapshot asynchronously. Opening the menu or clicking **Refresh** runs `agent-usage --stream`. After an explicit action the extension can request a follow-up reading. Countdown updates do not fetch data.
+The extension preloads the last snapshot asynchronously. Opening the menu or clicking **Refresh** runs `agent-usage --stream --account-only`. After an explicit action the extension can request a follow-up reading. Countdown updates do not fetch data.
 
 1. Each line is a full JSON snapshot. The first frame waits at most 2 ms for pending local checks after initial setup. Process startup, file reads and scheduling also contribute to elapsed time.
 2. The `pending` list identifies unfinished parts. Account-specific saved values require a matching identity. Unavailable account status is distinct from a verified sign-out.
@@ -72,7 +74,7 @@ The visual walkthrough checks the exact screenshot set in `verify/out/`. Widget 
 These checks use your current logins and local files. They are separate from the sandboxed suite. Build the release collector first.
 
 - Run `python3 -I verify/bench-local.py` to measure 30 warm offline runs using a temporary cache. Add `--baseline /path/to/previous/agent-usage` to alternate with a trusted older build. The comparison checks transcript file counts and daily token totals without printing them. Pause active CLI work for a consistent comparison.
-- Run `python3 -I verify/live-cli.py` with all three CLIs signed in. Pause active work so the readings stay comparable. This checks timestamps, account ownership, local token arithmetic, Codex pools, spending caps, credits, earned resets and dated totals. It passes the snapshot through a private pipe to the widget's view models.
+- Run `python3 -I verify/live-cli.py` with all three CLIs signed in. Pause active work so the readings stay comparable. This checks timestamps, account ownership, absence of device-local counts in every frame, Codex pools, spending caps, credits, earned resets and dated totals. It passes the snapshot through a private pipe to the widget's view models.
 - When live limits are enabled the check compares Claude's [local usage command](https://code.claude.com/docs/en/commands) and Google's [CLI quotas](https://antigravity.google/docs/cli/commands/usage/) against the collector. It expects Claude Code's English time format. Changes in wording or locale can fail the check. The widget never parses that prose. AGY comparisons allow 0.1 percentage point for rounding and distinguish zero from tiny usage. The [credits command](https://antigravity.google/docs/cli/reference/) cannot identify the account. A missing account balance stays unknown. Both AGY commands run after collection so they cannot mask a failed renewal.
 
 Claude's [status line](https://code.claude.com/docs/en/statusline) requires an active session with an API response and omits model-specific weekly limits. The optional Claude quota endpoint and Google's direct Cloud Code endpoints are internal interfaces that can change. The CLI comparisons help detect those changes.

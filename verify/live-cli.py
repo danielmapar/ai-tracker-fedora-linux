@@ -214,10 +214,12 @@ def check():
     run("codex", "login", "status")
     started = int(time.time())
     start = time.monotonic()
-    frames = [json.loads(line) for line in run(str(COLLECTOR), "--stream").splitlines()]
+    frames = [json.loads(line) for line in run(str(COLLECTOR), "--stream", "--account-only").splitlines()]
     elapsed = time.monotonic() - start
     finished = int(time.time())
     require(frames and frames[-1]["pending"] == [], "incomplete collector stream")
+    require(all(frame[name]["tokens"] is None and f"{name}.tokens" not in frame["pending"]
+                for frame in frames for name in ("claude", "gemini")), "device-local tokens in widget stream")
     data = frames[-1]
     # Do not immediately probe a throttled account a second time via /usage.
     # Check the other providers and the UI, then fail the live gate explicitly.
@@ -236,12 +238,9 @@ def check():
             require(not usage.get("error") and not usage.get("stale")
                     and isinstance(usage["windows"], list), f"{name} live quota")
             require(started <= usage.get("fetched_at", 0) <= finished, f"{name} old quota timestamp")
-        tokens = data[name]["tokens"]
-        require(started <= tokens["collected_at"] <= finished and not tokens.get("stale")
-                and not tokens.get("error"), f"{name} old or unavailable token totals")
-        if name != "codex":
-            require(tokens["today_total"] == sum(tokens["today_" + key] for key in
-                    ("uncached_input", "output", "cache_read", "cache_write")), f"{name} token arithmetic")
+    tokens = data["codex"]["tokens"]
+    require(started <= tokens["collected_at"] <= finished and not tokens.get("stale")
+            and not tokens.get("error"), "Codex old or unavailable token totals")
     require(claude["loggedIn"] and claude.get("email")
             and claude["email"].casefold() == data["claude"]["account"]["email"].casefold(),
             "Claude CLI and collector identities differ")
@@ -254,7 +253,7 @@ def check():
         require(data["claude"]["account"]["account_id"] == key, "Claude organization mismatch")
         if not claude_throttled and not data["claude"]["usage"].get("off"):
             require(data["claude"]["usage"]["account_id"] == key, "Claude quota organization mismatch")
-    print("PASS Claude identity, plan and local token arithmetic")
+    print("PASS Claude identity and plan, account-only stream for all providers")
     check_codex(data["codex"])
     if not claude_throttled and not data["claude"]["usage"].get("off"):
         reply = json.loads(run("claude", "--strict-mcp-config", "--no-session-persistence", "--tools", "",

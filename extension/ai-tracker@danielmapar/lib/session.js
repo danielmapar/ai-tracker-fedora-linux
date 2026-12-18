@@ -122,8 +122,7 @@ export function checkDayRollover(host) {
     return true;
 }
 
-// Purge account-scoped fields immediately when confirming Switch… (R3-03) while keeping
-// machine-local transcript totals (Claude/Gemini) intact.
+// Purge all readings, including legacy transcript data, when confirming Switch… (R3-03).
 function purgeProviderAccount(data, key, unavailMsg = null) {
     if (!data || typeof data !== 'object')
         return data;
@@ -137,8 +136,7 @@ function purgeProviderAccount(data, key, unavailMsg = null) {
     copy.usage = unavailMsg
         ? {error: 'Refresh to verify limits for the active account.'}
         : null;
-    if (key === 'codex')
-        copy.tokens = null;
+    copy.tokens = null;
     return {...data, [key]: copy};
 }
 

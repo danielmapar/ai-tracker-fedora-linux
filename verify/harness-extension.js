@@ -120,7 +120,8 @@ export default class HarnessExtension extends Extension {
         check(ind._pending.size === 0 && ind._proc === null && !ind._lastError, 'stream completes');
         tab('claude'); await sleep(900); await shotActor('06-stream-done-claude', menu());
         close(); await sleep(300);
-        check(runs() === 1 && readText(`${SC}/runs.log`).includes('--stream'), 'one --stream run per open');
+        check(runs() === 1 && readText(`${SC}/runs.log`).includes('--stream --account-only'),
+            'one account-only stream per open');
 
         // 2. existing states (single-frame collector output)
         setScenario('healthy'); await allTabs('07-healthy');

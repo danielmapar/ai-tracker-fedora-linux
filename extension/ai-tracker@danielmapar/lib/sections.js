@@ -104,6 +104,11 @@ export function buildAccount(host, m, tab) {
 }
 
 export function buildTokens(host, m) {
+    if (m.key !== 'codex') {
+        if (!m.accountUsage)
+            return vbox('au-section', {visible: false});
+        return wrapped('This usage report doesn’t include daily token totals.', 'au-muted');
+    }
     const t = m.tokens;
     const parts = [`${m.key}.tokens`];
     const loading = parts.some(p => host._pending.has(p));

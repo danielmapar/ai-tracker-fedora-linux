@@ -518,18 +518,25 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
     // Signed-out Codex must never display whole-account tokens even if pending payload still contains them.
     const t = tokensModel('codex', {today: 24500000, last_7_days: 152000000, lifetime: 1840000000}, false);
     eq(t, null, 'signed-out Codex drops whole-account tokens');
-    // Local Claude/Gemini machine transcripts remain independent when signed out.
-    const localT = tokensModel('claude', {today_total: 10000, today_output: 500, today_uncached_input: 100}, false);
-    check(localT !== null && localT.aside === 'this computer', 'signed-out Claude keeps machine-local transcript totals');
-    eq(localT.tiles[2].value, '–', 'old snapshots cannot distinguish cache reads and writes');
     for (const key of ['claude', 'gemini']) {
-        const tokens = tokensModel(key, {today_total: 1000, today_output: 100,
-            today_uncached_input: 200, today_cache_read: 400, today_cache_write: 300});
-        eq(tokens.tiles[2].value, '40.0%', key + ' counts only cache hits');
-        const share = n => tokensModel(key, {today_total: 10000, today_cache_read: n}).tiles[2].value;
-        eq(share(1), '<0.1%', 'a small hit share is visible');
-        eq(share(9999), '>99.9%', 'partial hits never display as all cached');
-        eq(share(10000), '100%', 'all tokens were read from cache');
+        for (const local of [null, {today_total: 0}, {today_total: 10000, today_output: 500},
+            {error: 'lost', stale: {today_total: 10000}}]) {
+            eq(tokensModel(key, local, false), null, key + ' signed out hides local totals');
+            const m = buildModel(key, {
+                account: {logged_in: true, email: 'user@example.com'},
+                usage: {account_email: 'user@example.com', windows: [{label: 'Weekly', pct: 2}]},
+                tokens: local,
+            }, new Set([key + '.tokens']), new Set([key + '.tokens']));
+            eq(m.tokens, null, key + ' suppresses local totals even from old frames');
+            eq(m.tokensPending, false, key + ' ignores local pending status');
+            eq(m.usage.windows[0].pct, 2, key + ' keeps weekly account usage');
+            eq(m.accountUsage, true, key + ' identifies account report');
+        }
+        for (const usage of [{off: true}, {error: 'offline'}, {account_email: 'other@example.com',
+            windows: [{label: 'Weekly', pct: 90}]}]) {
+            const m = buildModel(key, {account: {logged_in: true, email: 'user@example.com'}, usage});
+            eq(m.accountUsage, false, key + ' missing or mismatched report has no scope label');
+        }
     }
     const partial = {today: null, last_7_days: 2100, reported_days: 6, lifetime: 8900};
     const delayed = tokensModel('codex', partial);
@@ -671,7 +678,7 @@ eq(redactError('Failed to restart unit: simulated failure'), 'Failed to restart 
         usage: {windows: [{label: 'Weekly', pct: 10}]},
         tokens: {today_total: 182000000, today_output: 940000, today_uncached_input: 2100},
     }, new Set(), new Set(), {snapshotDay: midnight + 60, midnight});
-    check(claudeTodaySnap.tokens !== null, 'same-day disk snapshot keeps Claude Tokens today');
+    eq(claudeTodaySnap.tokens, null, 'same-day disk snapshot hides local Claude totals');
 
     // R3-11: localMidnight(epochS) rolls cleanly forward across midnight for live rendered invalidation.
     const nextDayMidnight = localMidnight(midnight + 86400 + 3600);

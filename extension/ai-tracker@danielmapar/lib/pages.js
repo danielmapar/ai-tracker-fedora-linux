@@ -71,10 +71,12 @@ function sectionKey(host, name, tab, m) {
         return JSON.stringify([m.account, loading([`${tab.key}.account`])]);
     case 'limits':
         return JSON.stringify([
-            m.usage, m.account.loggedIn, m.account.loading, m.account.unavailable, m.account.meta,
+            m.usage, m.accountUsage, m.account.loggedIn, m.account.loading, m.account.unavailable, m.account.meta,
             loading([`${tab.key}.usage`]),
         ]);
     case 'tokens':
+        if (tab.key !== 'codex')
+            return m.accountUsage;
         return JSON.stringify([m.tokens, host._renderedDay, loading([`${tab.key}.tokens`])]);
     }
 }

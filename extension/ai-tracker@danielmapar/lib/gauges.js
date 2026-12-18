@@ -224,7 +224,8 @@ export function buildLimits(host, m, tab, reason) {
     const loading = parts.some(p => host._pending.has(p));
     const u = m.usage;
     const incomplete = Boolean(u.incomplete && !loading);
-    const sec = buildSection('Plan limits', incomplete ? 'saved · incomplete' : null, loading, incomplete);
+    const scope = m.accountUsage ? 'all devices' : null;
+    const sec = buildSection('Plan limits', incomplete ? 'saved · incomplete' : scope, loading, incomplete);
     const card = vbox('au-card au-limits', {x_expand: true});
     host._pendingFx(card, parts);
 

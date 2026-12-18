@@ -47,6 +47,7 @@ struct CliOpts {
     help: bool,
     version: bool,
     stream: bool,
+    account_only: bool,
     pretty: bool,
 }
 
@@ -60,6 +61,7 @@ fn parse_cli(args: &[String]) -> CliOpts {
         help,
         version,
         stream,
+        account_only: args.iter().any(|a| a == "--account-only"),
         pretty,
     }
 }
@@ -330,9 +332,10 @@ fn main() {
     let opts = parse_cli(&args);
     if opts.help {
         println!(
-            "Usage: agent-usage [--stream] [--pretty] [--offline] [--help] [--version]\n\n\
+            "Usage: agent-usage [--stream] [--account-only] [--pretty] [--offline] [--help] [--version]\n\n\
              Options:\n  \
              --stream    Emit newline-delimited JSON snapshots as each probe finishes\n  \
+             --account-only  Skip device-local Claude and Gemini transcript counts\n  \
              --pretty    Pretty-print JSON output (ignored when --stream is set)\n  \
              --offline   Skip live cloud usage APIs\n  \
              -h, --help  Show this help message and exit\n  \
@@ -461,7 +464,7 @@ fn main() {
                 trace("codex rpc: done");
             });
         }
-        {
+        if !opts.account_only {
             let tx = tx.clone();
             s.spawn(move || {
                 let r = tokens::claude_tokens_today(h_ref, midnight);
@@ -469,7 +472,7 @@ fn main() {
                 let _ = tx.send((Part::ClaudeTokens, r.value));
             });
         }
-        {
+        if !opts.account_only {
             let tx = tx.clone();
             s.spawn(move || {
                 let r = tokens::gemini_tokens_today(h_ref, midnight);
@@ -500,10 +503,8 @@ fn main() {
         });
 
         let mut pending: Vec<Part> = vec![
-            Part::ClaudeTokens,
             Part::CodexAccount,
             Part::GeminiAccount,
-            Part::GeminiTokens,
             Part::RexPassive,
             Part::RexLive,
             Part::ClaudeUsage,
@@ -511,6 +512,9 @@ fn main() {
             Part::CodexTokens,
             Part::GeminiUsage,
         ];
+        if !opts.account_only {
+            pending.extend([Part::ClaudeTokens, Part::GeminiTokens]);
+        }
         if need_claude_cli {
             pending.insert(0, Part::ClaudeAccount);
         }
@@ -625,6 +629,7 @@ mod tests {
                 help: false,
                 version: false,
                 stream: true,
+                account_only: false,
                 pretty: false
             }
         );
@@ -634,6 +639,7 @@ mod tests {
                 help: false,
                 version: false,
                 stream: true,
+                account_only: false,
                 pretty: false
             }
         );
@@ -643,9 +649,11 @@ mod tests {
                 help: false,
                 version: false,
                 stream: false,
+                account_only: false,
                 pretty: true
             }
         );
+        assert!(s(&["--stream", "--account-only"]).account_only);
         assert!(s(&["--help"]).help);
         assert!(s(&["-h"]).help);
         assert!(s(&["--version"]).version);

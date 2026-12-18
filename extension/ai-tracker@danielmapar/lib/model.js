@@ -266,18 +266,15 @@ export function tokensModel(
     snapshotDay = null,
     midnight = localMidnight(),
 ) {
-    if (!t || typeof t !== 'object')
-        return null;
-    // Codex tokens are whole-account totals: never display them when signed out or mismatched.
-    if (key === 'codex' && (!allowStale || !accountMatches(t, accountId)))
+    // Only Codex reports account token totals. Older snapshots can include
+    // Claude or Gemini transcript totals from just this computer, even zeroes.
+    if (key !== 'codex' || !allowStale || !t || typeof t !== 'object' || !accountMatches(t, accountId))
         return null;
 
     let staleAt = null;
     if (t.error) {
-        if (!allowStale)
-            return null;
         const s = t.stale;
-        if (!s || typeof s !== 'object' || (key === 'codex' && !accountMatches(s, accountId, {requireTag: true})))
+        if (!s || typeof s !== 'object' || !accountMatches(s, accountId, {requireTag: true}))
             return null;
         const at = num(s.fetched_at);
         const staleDay = parseCollectionDay(s.collection_day ?? s.day);
@@ -297,34 +294,6 @@ export function tokensModel(
         (Number.isFinite(itemAt) && itemAt < midnight) ||
         (Number.isFinite(snapAt) && snapAt < midnight);
 
-    if (key === 'claude' || key === 'gemini') {
-        if (prevDay)
-            return null;
-        const total = num(t.today_total);
-        if (!Number.isFinite(total))
-            return null;
-        const out = num(t.today_output);
-        // Cache creation is billed input, not a cache hit. Older snapshots
-        // combine writes and reads and cannot establish the hit share.
-        const reads = num(t.today_cache_read);
-        const cached = total > 0 && reads >= 0 && reads <= total ? reads / total * 100 : NaN;
-        const share = !Number.isFinite(cached) ? '–'
-            : cached === 100 ? '100%'
-            : cached > 99.9 ? '>99.9%'
-            : cached > 0 && cached < 0.1 ? '<0.1%'
-            : `${cached.toFixed(1)}%`;
-        return {
-            title: 'Tokens today',
-            aside: unfinished ? 'saved · incomplete' : 'this computer',
-            staleAt: unfinished ? 'incomplete' : null,
-            incomplete: unfinished,
-            tiles: [
-                {value: fmtTokens(total), caption: 'total'},
-                {value: fmtTokens(out), caption: 'output'},
-                {value: share, caption: 'from cache'},
-            ],
-        };
-    }
     const today = prevDay ? NaN : num(t.today);
     const week = num(t.last_7_days);
     const lifetime = num(t.lifetime);
@@ -351,9 +320,9 @@ export function tokensModel(
 export function buildModel(key, d, pending = new Set(), unfinished = new Set(), opts = null) {
     const accountPending = pending.has(`${key}.account`);
     const usagePending = pending.has(`${key}.usage`);
-    const tokensPending = pending.has(`${key}.tokens`);
+    const tokensPending = key === 'codex' && pending.has(`${key}.tokens`);
     const usageUnfinished = unfinished.has(`${key}.usage`);
-    const tokensUnfinished = unfinished.has(`${key}.tokens`);
+    const tokensUnfinished = key === 'codex' && unfinished.has(`${key}.tokens`);
 
     const account = accountModel(key, d.account, accountPending);
     // R13-06: Invalid identity (oversized/BiDi/control/whitespace account_id) fails closed with `{invalid: true}`
@@ -434,5 +403,7 @@ export function buildModel(key, d, pending = new Set(), unfinished = new Set(), 
         : usage.off ? 'Live limits off'
         : top ? [top.label, 'at', displayPct(top.pct) + '%'].join(' ')
         : 'No active limits reported');
-    return {key, account, usage, tokens, level, summary, tokensPending};
+    const accountUsage = allowStale && !account.loading && !usage.off && !usage.error &&
+        (usage.windows.length > 0 || usage.extras.length > 0 || Boolean(usage.limitReached));
+    return {key, account, usage, accountUsage, tokens, level, summary, tokensPending};
 }

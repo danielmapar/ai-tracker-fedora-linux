@@ -731,7 +731,7 @@ def _(sb):
     # Exercise the actual expiry recovery path in the GNOME contract fixture.
     sb.set_gemini_secret(oauth_fixture("fake-expired", -60))
     prepare_renewal(sb, oauth_fixture())
-    frames, first, total = sb.collect("--stream")
+    frames, first, total = sb.collect("--stream", "--account-only")
     eq(agy_calls(sb), ["agy usage --json"], "session renewed during widget refresh")
     assert "codex.tokens" in frames[0]["pending"], frames[0]["pending"]
     assert total > 0.55, f"whole run {total:.2f} s: the slow call was not waited for"
@@ -751,6 +751,51 @@ def _(sb):
         with open(os.path.join(OUT, "real-collector.stream"), "w") as f:
             for i, fr in enumerate(frames):
                 f.write(f"{0.05 if i == 0 else 0.3} {json.dumps(fr)}\n")
+
+
+@test("Account-only mode never replays local counts, even from a same-day diagnostic snapshot")
+def _(sb):
+    previous = last(sb.collect("--stream")[0])
+    for key in ("claude", "gemini"):
+        assert previous[key]["tokens"]["today_total"] > 0, "fixture requires local activity"
+    sb.set_codex({"slow": {"account/usage/read": 0.3}})
+    frames, _, _ = sb.collect("--stream", "--account-only")
+    assert len(frames) > 1
+    for frame in frames + sb.collect("--account-only")[0]:
+        for key in ("claude", "gemini"):
+            assert f"{key}.tokens" not in frame.get("pending", [])
+            eq(frame[key]["tokens"], None, f"{key} local tokens")
+    eq(last(frames)["pending"], [], "finished account-only stream")
+    eq(last(frames)["codex"]["tokens"]["today"], 1_000_000, "account token report")
+    eq(len(last(frames)["gemini"]["usage"]["windows"]), 4, "AGY account quotas")
+
+
+@test("Two devices with the same accounts and different transcripts show the same provider usage")
+def _(sb):
+    other = Sandbox()
+    try:
+        # Keep both logins but give only the first machine any local history.
+        for folder in (".claude/projects", ".gemini/antigravity-cli/brain"):
+            shutil.rmtree(other.path(folder))
+        for machine in (sb, other):
+            data = last(machine.collect("--stream", "--account-only")[0])
+            eq(data["codex"]["tokens"]["today"], 1_000_000, "Codex daily report")
+            eq([w["pct"] for w in data["codex"]["usage"]["windows"]], [7, 11], "Codex quotas")
+            eq(sorted(round(w["pct"]) for w in data["gemini"]["usage"]["windows"]),
+               [22, 35, 46, 70], "AGY quotas")
+            # Claude has no test origin. Exercise a matching saved account reading offline.
+            machine.write(".config/ai-tracker/config.json", {"claude_live_limits": True})
+            machine.write(".cache/agent-usage/claude-usage-last.json", {
+                "_account": "user@example.com", "_account_kind": "email", "fetched_at": NOW - 10,
+                "windows": [{"label": "Weekly", "pct": 2.0, "resets_at": NOW + 86400}],
+            }, 0o600)
+            cached = last(machine.collect("--offline", "--account-only")[0])
+            eq(cached["claude"]["usage"]["stale"]["windows"][0]["pct"], 2, "saved weekly usage")
+            for frame in (data, cached):
+                for key in ("claude", "gemini"):
+                    eq(frame[key]["tokens"], None, f"{key} device-local tokens")
+    finally:
+        other.close()
 
 
 @test("Claude account: email, organisation and the Ultra plan (Max 20x login), read from files")
@@ -2883,10 +2928,10 @@ def _(sb):
 @test("Frame 1 latency benchmark (R2-06): 100 warm runs (p95 <= 50 ms) and 100 cold runs (p95 <= 100 ms)")
 def _(sb):
     sb.set_codex({"slow": {"account/usage/read": 0.12}})
-    sb.collect("--stream")  # warm caches once
+    sb.collect("--stream", "--account-only")  # warm widget caches once
     warm = []
     for _ in range(100):
-        _, first, _ = sb.collect("--stream")
+        _, first, _ = sb.collect("--stream", "--account-only")
         warm.append(first * 1000.0)
     warm.sort()
     wp50, wp95, wp99 = warm[50], warm[95], warm[99]
@@ -2897,7 +2942,7 @@ def _(sb):
     cache_dir = sb.path(".cache/agent-usage")
     for _ in range(100):
         shutil.rmtree(cache_dir, ignore_errors=True)
-        _, first, _ = sb.collect("--stream")
+        _, first, _ = sb.collect("--stream", "--account-only")
         cold.append(first * 1000.0)
     cold.sort()
     cp50, cp95, cp99 = cold[50], cold[95], cold[99]

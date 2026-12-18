@@ -338,7 +338,7 @@ function defineTests(ext) {
         const before = runs();
         await c.show('healthy');
         eq(runs() - before, 1, 'runs per open');
-        ok(/start healthy --stream/.test(readText(`${SC}/runs.log`)), 'run used --stream');
+        ok(/^start healthy --stream --account-only$/m.test(readText(`${SC}/runs.log`)), 'account-only stream');
     });
 
     test('Fetch policy', 'nothing runs while the menu stays closed: no fetch, no timers', async c => {
@@ -701,16 +701,43 @@ function defineTests(ext) {
     });
 
     // ---------------- tokens ----------------
-    test('Tokens', 'Claude: today\'s total, output and share from cache', async c => {
-        await c.show('healthy');
-        c.expectText(/^182\.0M$/m); c.expectText(/^940\.0k$/m); c.expectText(/from cache/);
-        c.expectText(/this computer/);
+    async function checkAccountUsage(c, key, pct) {
+        await c.show('healthy', key);
+        c.expectText(new RegExp(`^${pct}%$`, 'm'));
+        c.expectText(/^all devices$/m);
+        c.expectText(/doesn’t include daily token totals/);
+        c.expectNoText(/Tokens today|from cache|this computer|182\.0M|45\.2M|940\.0k|310\.0k/);
+    }
+
+    test('Tokens', 'Claude shows account usage even with local transcripts', async c => {
+        await checkAccountUsage(c, 'claude', 24);
+    });
+
+    test('Tokens', 'Gemini shows account usage even with local transcripts', async c => {
+        await checkAccountUsage(c, 'gemini', 22);
+    });
+
+    test('Tokens', 'Claude and Gemini keep 2% weekly usage with zero or absent local activity', async c => {
+        for (const key of ['claude', 'gemini']) {
+            for (const local of [true, false]) {
+                await c.show(custom(`${key}-account-week-${local}`, 'healthy', d => {
+                    d[key].usage.windows = [{label: 'Weekly', pct: 2, resets_at: nowS() + 86400}];
+                    d[key].tokens = local ? {today_total: 0, today_output: 0, today_cache_read: 0} : null;
+                }), key);
+                c.expectText(/^Weekly$/m);
+                c.expectText(/^2%$/m);
+                c.expectText(/^all devices$/m);
+                c.expectNoText(/^0$|Tokens today|from cache|this computer|Token stats/m);
+                eq(c.model(key).tokens, null, 'no device-only totals');
+            }
+        }
     });
 
     test('Tokens', 'Codex: today, last 7 days and lifetime', async c => {
         await c.show('healthy', 'codex');
         c.expectText(/^24\.5M$/m); c.expectText(/^152\.0M$/m); c.expectText(/^1\.84B$/m);
         c.expectText(/whole account/);
+        c.expectText(/^all devices$/m);
     });
 
     test('Tokens', 'Codex distinguishes a delayed report from a zero and labels partial weeks', async c => {
@@ -727,21 +754,6 @@ function defineTests(ext) {
         c.expectText(/^0$/m);
         c.expectText(/^last 7 days$/m);
         c.expectNoText(/^No report$/m);
-    });
-
-    test('Tokens', 'cache writes do not inflate the hit percentage', async c => {
-        await c.show(custom('claude-cache-split', 'healthy', d => {
-            d.claude.tokens = {today_total: 1000, today_output: 100, today_uncached_input: 200,
-                today_cache_read: 400, today_cache_write: 300};
-        }));
-        c.expectText(/^40\.0%$/m);
-        c.expectNoText(/^70\.0%$/m);
-    });
-
-    test('Tokens', 'Gemini: today\'s total, output and share from cache', async c => {
-        await c.show('healthy', 'gemini');
-        c.expectText(/^45\.2M$/m); c.expectText(/^310\.0k$/m); c.expectText(/from cache/);
-        c.expectText(/this computer/);
     });
 
     test('Limits', 'Gemini: model group quota rings, AI credits and stale fallback', async c => {
@@ -788,7 +800,8 @@ function defineTests(ext) {
         c.expectText(/^152\.0M$/m, 'Codex 7d shown before midnight');
         c.expectText(/^1\.84B$/m, 'Codex lifetime shown before midnight');
         c.tab('claude'); await sleep(150);
-        c.expectText(/^182\.0M$/m, 'Claude Tokens today shown before midnight');
+        c.expectText(/^24%$/m, 'Claude account usage before midnight');
+        c.expectNoText(/^182\.0M$/m, 'local Claude totals stay hidden');
 
         // Advance clock across local midnight; failing collector refresh must NOT keep yesterday's daily totals.
         const beforeMidnight = c.ind._localMidnight();
@@ -1537,7 +1550,7 @@ function defineTests(ext) {
         await c.idle(); await sleep(150);
         ok(!c.ind._switchPending.has('codex'), 'R4-02: strictly newer live run resolves _switchPending');
 
-        // Claude switch preserves machine-local Tokens today while purging account-scoped fields.
+        // Switching accounts must not reveal device-local totals from old snapshots.
         await c.show('healthy', 'claude');
         await c.click(/^Switch…/, 'arm Claude switch');
         await c.click(/^Confirm$/, 'confirm Claude switch');
@@ -1546,7 +1559,8 @@ function defineTests(ext) {
         await c.idle(); await sleep(150);
         c.expectNoText(/user@example\.com/, 'Claude post-switch failed refresh hides previous email');
         c.expectNoText(/^24%$/m, 'Claude post-switch failed refresh hides previous limits');
-        c.expectText(/^182\.0M$/m, 'Claude post-switch preserves machine-local Tokens today');
+        c.expectNoText(/^182\.0M$|Tokens today/m, 'Claude post-switch hides device-local totals');
+        eq(c.ind._data.claude.tokens, null, 'Claude post-switch discards legacy totals');
 
         // R6-05, R7-08, R8-08 & Neon R7-N2: Verify stale-OAuth fallback suppression FIRST, then end
         // on the production-shaped Gemini API-key payload ({windows: [], credits: null}) so this test's
@@ -1745,6 +1759,12 @@ function defineTests(ext) {
             }
         } finally {
             c.ind._actionTimeoutMs = origTimeout;
+            // The last synthetic failure schedules a 60-second recheck. Cancel it
+            // before the next scenario so test teardown waits only for real work.
+            if (c.ind._recheckId) {
+                GLib.source_remove(c.ind._recheckId);
+                c.ind._recheckId = 0;
+            }
             if (exists(descPidFile))
                 GLib.unlink(descPidFile);
         }
@@ -2025,7 +2045,8 @@ function defineTests(ext) {
             c.expectText(new RegExp(`^${pct}%$`, 'm'), 'live quota after automatic renewal');
         c.expectText(/^500$/m, 'fresh credits after renewal');
         c.expectNoText(/Login token expired|Could not renew|Saved numbers from|Limits unavailable/);
-        c.expectText(/from cache/);
+        c.expectText(/^all devices$/m);
+        c.expectNoText(/from cache|Tokens today|this computer/);
     });
 
     // ---------------- performance ----------------

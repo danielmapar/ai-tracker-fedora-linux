@@ -56,14 +56,7 @@ for (const key of ['claude', 'codex', 'gemini']) {
             check(!tiles[0].caption.includes('avg'), 'Codex partial average');
         }
     } else {
-        check(tiles?.[0].value === fmtTokens(t.today_total) && tiles[1].value === fmtTokens(t.today_output),
-            key + ' local totals');
-        if (t.today_total) {
-            const value = Number.parseFloat(tiles[2].value.replace(/^[<>]/, ''));
-            check(Math.abs(value - 100 * t.today_cache_read / t.today_total) <= 0.1, key + ' cache share');
-        } else {
-            check(tiles[2].value === '–', key + ' empty day');
-        }
+        check(tokens === null, key + ' device-local tokens hidden');
     }
 }
 if (frame.rex?.installed) {
