@@ -1,13 +1,11 @@
 //! Let Antigravity renew its own OAuth session. Only trust a subsequent
 //! authenticated API response, never CLI output (which has no account ID).
 use super::credentials::{load_until, oauth_key, GeminiCreds};
-use crate::cache::{cache_dir, private_dir, read_cache_json, read_json, write_private};
+use crate::cache::{cache_dir, lock_dir, read_cache_json, read_json, write_private};
 use crate::system::{home, now, runtime_dir, trace};
 use serde_json::json;
-use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,27 +23,6 @@ fn reload(deadline: Instant) -> GeminiCreds {
         true,
         deadline.min(Instant::now() + Duration::from_secs(2)),
     )
-}
-
-// Serialize concurrent collectors, then re-read the keyring. A waiting
-// collector normally finds the token that the lock holder just renewed.
-fn lock(dir: &Path, deadline: Instant) -> Option<File> {
-    if !private_dir(dir) {
-        return None;
-    }
-    let file = File::open(dir).ok()?;
-    loop {
-        // SAFETY: the directory fd stays open for the lifetime of the guard.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Some(file);
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
-            || Instant::now() >= deadline
-        {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
 }
 
 fn run_usage(deadline: Instant) -> std::io::Result<()> {
@@ -139,7 +116,7 @@ pub(super) fn renew(original: &GeminiCreds, deadline: Instant) -> Renewal {
     let dir = cache
         .clone()
         .unwrap_or_else(|| runtime_dir().join("ai-tracker"));
-    let Some(_guard) = lock(&dir, deadline.min(Instant::now() + CLI_LIMIT)) else {
+    let Some(_guard) = lock_dir(&dir, deadline.min(Instant::now() + CLI_LIMIT)) else {
         return Renewal::Unavailable;
     };
     let current = match checked_reload(&key, deadline) {

@@ -1,6 +1,7 @@
 //! Claude Code account, zeroized credentials and live usage limits.
 
 use crate::cache::{read_bytes_capped, with_last_good, AccountIdentity, MAX_CACHE_FILE_BYTES};
+use crate::claude_renewal::{renew, Renewal};
 use crate::part::{attach_capped_window_meta, cap_usage_windows, ObservationState, UsageWindow};
 use crate::system::{http_agent, is_offline, now, parse_iso, run, sanitize_text, tool, trace};
 use serde::Deserialize;
@@ -12,7 +13,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
@@ -210,6 +211,20 @@ fn claude_org_key(email: &Value, org: &Value) -> Result<Option<String>, ()> {
     AccountIdentity::email(&email).ok_or(())?;
     AccountIdentity::id(org).ok_or(())?;
     AccountIdentity::fingerprint("claude", &(email, org)).map(Some)
+}
+
+/// Whether the local OAuth login still belongs to the account a reading was requested for.
+pub fn same_claude_account(oauth_account: Option<&Value>, active: &Value) -> bool {
+    let Some(a) = oauth_account else {
+        return false;
+    };
+    let same_email = matches!(
+        (a["emailAddress"].as_str(), active["email"].as_str()),
+        (Some(x), Some(y)) if x.trim().eq_ignore_ascii_case(y.trim())
+    );
+    same_email
+        && claude_org_key(&a["emailAddress"], &a["organizationUuid"])
+            .is_ok_and(|id| id.as_deref() == active["account_id"].as_str())
 }
 
 /// Direct file detection for standard claude.ai logins (sub-millisecond).
@@ -416,33 +431,77 @@ pub fn claude_usage_for_account(
     let Some(token) = creds.access_token() else {
         return json!({ "error": "Not signed in to Claude Code" });
     };
-    let v = claude_usage_live(creds, token);
+    // Keep the renewal and retry within the widget's refresh budget.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let v = match claude_usage_live(creds, token, deadline) {
+        Err(LoginExpired) => match renew(token, active_account, deadline) {
+            Renewal::Retry(fresh) => fresh
+                .access_token()
+                .ok_or(LoginExpired)
+                .and_then(|t| claude_usage_live(&fresh, t, deadline)),
+            // Never include the previous account's cached limits.
+            Renewal::Changed => {
+                return json!({ "error": "Claude account changed. Refresh to check its limits." })
+            }
+            Renewal::Unavailable => Err(LoginExpired),
+        },
+        other => other,
+    }
+    .unwrap_or_else(|LoginExpired| {
+        json!({ "error": "Could not renew the Claude login. Retry in a minute. If this continues, run `claude` in a terminal." })
+    });
     let ok = v.get("windows").is_some();
     let acct = AccountIdentity::from_account_value(active_account);
     with_last_good("claude-usage-last.json", v, ok, acct.as_ref())
 }
 
-fn claude_usage_live(creds: &ClaudeCreds, token: &str) -> Value {
-    let expired = creds
-        .expires_at
-        .map(|ms| ms / 1000 < now())
-        .unwrap_or(false);
-    if expired {
-        return json!({ "error": "Login token expired. Use any Claude Code session and it renews." });
+/// The access token has expired or the server rejected it (HTTP 401).
+struct LoginExpired;
+
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// Test builds may send made-up fixture tokens to a loopback server. Release builds cannot.
+fn usage_endpoint(_token: &str) -> (String, bool) {
+    #[cfg(feature = "test-endpoints")]
+    if let Ok(url) = std::env::var("AGENT_USAGE_CLAUDE_URL") {
+        if url.starts_with("http://127.0.0.1:") && _token.starts_with("fake-claude-") {
+            return (url, false);
+        }
     }
+    (USAGE_URL.to_string(), true)
+}
+
+fn claude_usage_live(
+    creds: &ClaudeCreds,
+    token: &str,
+    deadline: Instant,
+) -> Result<Value, LoginExpired> {
     if is_offline() {
-        return json!({ "error": "offline (AGENT_USAGE_OFFLINE)" });
+        return Ok(json!({ "error": "offline (AGENT_USAGE_OFFLINE)" }));
     }
-    let agent = http_agent(true);
+    if creds.expires_at.is_some_and(|ms| ms / 1000 <= now()) {
+        return Err(LoginExpired);
+    }
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(Duration::from_millis(1), Duration::from_secs(8));
+    let (url, https_only) = usage_endpoint(token);
     let auth = Zeroizing::new(format!("Bearer {token}"));
-    let resp = agent
-        .get("https://api.anthropic.com/api/oauth/usage")
+    let resp = http_agent(https_only)
+        .get(&url)
         .set("Authorization", auth.as_str())
         .set("anthropic-beta", "oauth-2025-04-20")
         .set("User-Agent", "agent-usage/0.1")
-        .timeout(Duration::from_secs(8))
+        .timeout(timeout)
         .call();
     trace("claude usage: response");
+    if matches!(resp, Err(ureq::Error::Status(401, _))) {
+        return Err(LoginExpired);
+    }
+    Ok(parse_usage_response(resp))
+}
+
+fn parse_usage_response(resp: Result<ureq::Response, ureq::Error>) -> Value {
     let d: Value = match resp {
         Ok(r) => {
             let status = r.status();
@@ -457,8 +516,8 @@ fn claude_usage_live(creds: &ClaudeCreds, token: &str) -> Value {
                 Err(_) => return json!({ "error": "Unreadable usage response" }),
             }
         }
-        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
-            return json!({ "error": "Login token rejected. Use any Claude Code session and it renews." })
+        Err(ureq::Error::Status(403, _)) => {
+            return json!({ "error": "Claude rejected usage access for this account (HTTP 403)." })
         }
         Err(ureq::Error::Status(429, _)) => {
             return json!({ "error": "claude.ai is rate-limiting usage checks. Try Refresh again in a minute." })

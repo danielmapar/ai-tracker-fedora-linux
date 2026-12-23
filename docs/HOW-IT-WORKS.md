@@ -27,6 +27,12 @@ For local diagnostics, running `agent-usage` without `--account-only` also count
 
 Claude's account and organization determine which saved quotas can appear. A model such as Fable can reach its own limit while the overall weekly quota still has room. Each Gemini gauge shows the reset time of the bucket that supplied its percentage. An absent credit balance stays hidden.
 
+### Claude session renewal
+
+Claude access tokens are short-lived, and Claude Code renews them only while it runs. The login itself also has an end date, after which you must sign in again. When live limits are on and the token has expired or the server returns HTTP 401, the collector runs `claude -p /usage` once in the background. `/usage` is a local command that makes no model request. The run saves no session and skips your hooks, plugins, tools and MCP servers. Claude Code manages the refresh token and saves the new login. The collector discards the output, checks that the account and organization still match, and requests the limits again.
+
+The collector waits up to eight seconds. It never kills the CLI, even if you close the menu, because interrupting a token rotation could lose the login. A separate 45-second limit stops a stuck run. Collectors share a lock. With caching enabled they also share a one-minute cooldown. A failed renewal keeps the last matching reading with its original time. Offline mode, disabled live limits, HTTP 403 and rate limits do not trigger renewal.
+
 ### Google session renewal
 
 The collector uses a valid Google access token directly. If the token expires, is missing from a renewable session, or Google returns HTTP 401, it can run `agy usage --json` once in the background. It checks for AGY in `~/.local/bin`, `/usr/local/bin` and `/usr/bin`. AGY manages its own refresh token. The tracker never runs login or logout during collection.

@@ -151,6 +151,28 @@ pub fn private_dir(dir: &Path) -> bool {
     true
 }
 
+/// Serialize concurrent collectors around a login renewal. Callers must re-read the login
+/// once they hold the lock: the previous holder has usually just renewed it.
+pub fn lock_dir(dir: &Path, deadline: std::time::Instant) -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    if !private_dir(dir) {
+        return None;
+    }
+    let file = fs::File::open(dir).ok()?;
+    loop {
+        // SAFETY: the directory fd stays open for the lifetime of the guard.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(file);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+            || std::time::Instant::now() >= deadline
+        {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 /// Read a regular non-symlink file without blocking (rejects FIFOs/sockets/symlinks and files > `max_bytes`).
 pub fn read_bytes_capped(p: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let f = OpenOptions::new()

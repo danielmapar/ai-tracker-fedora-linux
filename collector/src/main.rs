@@ -1,11 +1,13 @@
 //! agent-usage: print one JSON snapshot of Claude, Codex and Gemini (Antigravity) account usage
 //!
-//! Read-only: the collector never refreshes or rewrites login tokens and never starts, stops,
-//! or changes a service. It writes only to `$XDG_CACHE_HOME/agent-usage/` (or `~/.cache/agent-usage/`,
+//! The collector never reads refresh tokens into its state or rewrites a login itself. When an access
+//! token has expired it asks the provider's own CLI to renew it. It never starts, stops, or changes
+//! a service. It writes only to `$XDG_CACHE_HOME/agent-usage/` (or `~/.cache/agent-usage/`,
 //! directory `0700`, files `0600`).
 
 mod cache;
 mod claude;
+mod claude_renewal;
 mod codex;
 mod gemini;
 mod part;

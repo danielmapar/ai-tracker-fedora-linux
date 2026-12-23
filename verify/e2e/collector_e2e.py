@@ -839,6 +839,186 @@ def _(sb):
     eq(u["stale"]["windows"][0]["pct"], 32.0, "saved Weekly %")
 
 
+CLAUDE_USAGE_CMD = "claude -p /usage --no-session-persistence --safe-mode --strict-mcp-config --tools "
+
+
+class ClaudeRenewal:
+    """A usage server accepting only the renewed token, and a fake CLI that saves a new login."""
+    OLD, NEW = "fake-claude-old", "fake-claude-new"
+
+    def __init__(self, sb, expires=-60):
+        self.sb, self.seen, self.status = sb, [], 200
+        sb.write(".config/ai-tracker/config.json", {"claude_live_limits": True})
+        self.login(self.OLD, expires)
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                outer.seen.append(token)
+                status = outer.status if outer.status != 200 or token == outer.NEW else 401
+                body = json.dumps({"five_hour": {"utilization": 12, "resets_at": iso(NOW + 3600)}}).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.cli("")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def login(self, token, expires, rel=".claude/.credentials.json"):
+        self.sb.write(rel, {"claudeAiOauth": {
+            "accessToken": token, "refreshToken": REFRESH, "expiresAt": (NOW + expires) * 1000,
+            "scopes": ["user:inference"], "subscriptionType": "max"}}, 0o600)
+
+    def cli(self, before, renew=True):
+        """`before` is shell run by the fake CLI ahead of saving the new login."""
+        self.login(self.NEW, 3600, "next-login.json")
+        save = f'cp "{self.sb.path("next-login.json")}" "{self.sb.path(".claude/.credentials.json")}"'
+        self.sb._script("claude", f"""#!/bin/sh
+echo "claude $*" >> "{self.sb.calls}"
+[ "$1 $2" = "-p /usage" ] || exit 2
+[ ! -t 0 ] && [ -z "$DISPLAY$WAYLAND_DISPLAY" ] && [ "$BROWSER" = /usr/bin/false ] || exit 3
+echo 'CLI-PRIVATE-OUTPUT'
+{before}
+{save if renew else "exit 1"}
+""")
+
+    def collect(self, *flags, **env):
+        port = self.srv.server_address[1]
+        return self.sb.collect(*flags, AGENT_USAGE_CLAUDE_URL=f"http://127.0.0.1:{port}/", **env)
+
+    def usage(self, *flags):
+        return last(self.collect(*flags)[0])["claude"]["usage"]
+
+    def calls(self):
+        return [c for c in self.sb.calls_log() if c.startswith("claude ")]
+
+
+@test("Claude expired login: Claude Code renews it without a session and live limits resume")
+def _(sb):
+    with ClaudeRenewal(sb) as c:
+        frames, first, _ = c.collect("--stream", DISPLAY=":99", AGENT_USAGE_TRACE="1")
+        usage = last(frames)["claude"]["usage"]
+        assert first < 0.3, first
+        eq((usage["windows"][0]["pct"], "stale" in usage), (12, False), "fresh limits")
+        eq(c.calls(), [CLAUDE_USAGE_CMD], "one local command")
+        eq(c.seen, [c.NEW], "the expired token is never sent")
+        output = json.dumps(frames) + sb.last_stderr
+        for private in ("CLI-PRIVATE", c.OLD, c.NEW, REFRESH):
+            assert private not in output, private
+        c.usage()
+        eq(len(c.calls()), 1, "a valid token skips the CLI")
+
+
+@test("Claude 401 on an unexpired token renews and retries once")
+def _(sb):
+    with ClaudeRenewal(sb, expires=3600) as c:
+        eq(c.usage()["windows"][0]["pct"], 12, "limits after retry")
+        eq((c.seen, len(c.calls())), ([c.OLD, c.NEW], 1), "one renewal, one retry")
+
+
+@test("Claude simultaneous collectors share one renewal")
+def _(sb):
+    from concurrent.futures import ThreadPoolExecutor
+    with ClaudeRenewal(sb) as c:
+        c.cli("sleep 0.4")
+        with ThreadPoolExecutor(2) as pool:
+            readings = list(pool.map(lambda _: c.usage("--stream"), range(2)))
+        eq([u["windows"][0]["pct"] for u in readings], [12, 12], "both get limits")
+        eq(len(c.calls()), 1, "renewals")
+
+
+@test("Claude failed renewal keeps the dated reading, backs off, then recovers")
+def _(sb):
+    with ClaudeRenewal(sb) as c:
+        fetched = c.usage()["fetched_at"]
+        cooldown = ".cache/agent-usage/claude-renewal.json"
+        os.unlink(sb.path(cooldown))
+        c.login(c.OLD, -60)
+        c.cli("", renew=False)
+        for _ in range(2):
+            usage = c.usage()
+            assert "Could not renew" in usage["error"], usage
+            eq(usage["stale"]["fetched_at"], fetched, "saved reading")
+        eq(len(c.calls()), 2, "cooldown after a failure")
+        with open(sb.path(cooldown)) as f:
+            saved = json.load(f)
+        saved["at"] -= 61
+        sb.write(cooldown, saved, 0o600)
+        c.cli("")
+        assert "stale" not in c.usage(), "recovers after the cooldown"
+
+
+@test("Claude account change during renewal discards the previous account's limits")
+def _(sb):
+    with ClaudeRenewal(sb) as c:
+        c.usage()
+        os.unlink(sb.path(".cache/agent-usage/claude-renewal.json"))
+        c.login(c.OLD, -60)
+        c.seen.clear()
+        c.cli(f"""echo '{{"oauthAccount":{{"emailAddress":"other@example.com"}}}}' > "{sb.path('.claude.json')}" """)
+        usage = c.usage()
+        assert "changed" in usage["error"] and "stale" not in usage, usage
+        eq(c.seen, [], "requests for the changed account")
+
+
+@test("Claude renewal survives a closed menu: a killed collector never interrupts the CLI")
+def _(sb):
+    with ClaudeRenewal(sb) as c:
+        started = os.path.join(sb.fx, "claude.started")
+        c.cli(f'touch "{started}"; sleep 0.6')
+        p = subprocess.Popen([BIN, "--stream"], env=sb.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end = time.monotonic() + 4
+            while not os.path.exists(started) and time.monotonic() < end:
+                time.sleep(0.02)
+            assert os.path.exists(started), "CLI did not start"
+        finally:
+            p.kill()
+            p.wait(timeout=2)
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            with open(sb.path(".claude/.credentials.json")) as f:
+                if c.NEW in f.read():
+                    return
+            time.sleep(0.05)
+        raise AssertionError("the renewed login was not saved")
+
+
+@test("Claude slow renewal: the stream finishes without waiting for the CLI")
+def _(sb):
+    with ClaudeRenewal(sb) as c:
+        c.cli("exec sleep 14")
+        frames, first, total = c.collect("--stream")
+        assert first < 0.3 and total < 11, (first, total)
+        assert "Could not renew" in last(frames)["claude"]["usage"]["error"]
+
+
+@test("Claude offline, disabled, 403 and 429 never run the CLI")
+def _(sb):
+    with ClaudeRenewal(sb) as c:
+        c.usage("--offline")
+        sb.write(".config/ai-tracker/config.json", {"claude_live_limits": False})
+        eq(c.usage(), {"off": True}, "disabled")
+        sb.write(".config/ai-tracker/config.json", {"claude_live_limits": True})
+        c.login(c.OLD, 3600)
+        for c.status in (403, 429, 503):
+            assert "error" in c.usage()
+        eq(c.calls(), [], "CLI calls")
+
+
 @test("Claude tokens today: counted from today's transcripts, duplicates once, yesterday excluded")
 def _(sb):
     t = last(sb.collect()[0])["claude"]["tokens"]

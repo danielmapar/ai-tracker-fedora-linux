@@ -10,6 +10,7 @@ See account usage across devices for Claude Code, Codex and Gemini (Antigravity 
 - Claude and Gemini show the quota windows reported for the signed-in account. These reports omit daily token totals. A weekly percentage cannot tell you how many tokens you used today.
 - Codex shows whole-account tokens for today, the last seven days and the account's lifetime. **No report** means Codex hasn't supplied today's figure. A partial week shows how many days Codex reported.
 - Open the menu for a fresh reading or click **Refresh**. Saved readings appear while new results stream in. There is no periodic polling.
+- With live limits on, an expired Claude login renews through Claude Code when you refresh. You don't need to open a session. The command makes no model request and uses none of your plan.
 - Gemini renews an expired Google session through `agy usage --json` when you refresh. Keep AGY installed and signed in. A revoked Google login may still require you to sign in again.
 - Expand **Rex** for uptime, panes per tool, available session and Tailscale details, and server controls. AI Tracker stays usable without Rex.
 
